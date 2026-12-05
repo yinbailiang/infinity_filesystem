@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.coverage
+htmlcov/
+
+# Agent runtime data
+.agents/MEMORY/memorys/*
+.agents/TEMP_FILES/tmps/*
+!.agents/MEMORY/memorys/.gitkeep
+!.agents/TEMP_FILES/tmps/.gitkeep

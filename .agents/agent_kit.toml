@@ -1,0 +1,22 @@
+# agent_kit 项目配置（由 agent-kit 生成；可手工微调，改动在下次 update 时生效）
+kit_version = 1
+
+[project]
+name = "infinity-filesystem"
+summary = "InfinitySystem 的路径与虚拟文件系统原语库（语言内 POSIX 路径、源码单元）"
+package = "infinity_filesystem"
+src_dir = "src/infinity_filesystem"
+repo_url = ""
+pypi_name = ""
+extra_sources = []
+
+[toolchain]
+setup = "uv sync --group dev && uv run pre-commit install"
+lint = "uv run ruff check ."
+format = "uv run ruff format ."
+typecheck = "uv run pyright"
+test = "uv run pytest --cov=infinity_filesystem --cov-fail-under=90 -q"
+extras = []
+
+[skills]
+enabled = ["modify-core-api", "pre-commit-check", "write-tests", "write-docs", "write-skill", "init-project", "setup-cicd"]

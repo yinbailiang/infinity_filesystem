@@ -1,0 +1,95 @@
+[project]
+name = "infinity-filesystem"
+version = "0.1.0"
+description = "InfinitySystem 的路径与虚拟文件系统原语（语言内 POSIX 路径、可组合 VFS）"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "infinity_system: yin_bailiang" },
+]
+keywords = [
+    "filesystem",
+    "vfs",
+    "path",
+    "posix",
+    "infinity-system",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+# 测试组
+test = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+]
+# 开发组
+dev = [
+    "ruff>=0.15.21",
+    "pyright",
+    "pre-commit>=4.0",
+    "infinity-agent-kit>=1.1.0",
+    { include-group = "test" },
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+infinity_filesystem = ["py.typed"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+    "E",      # pycodestyle errors
+    "F",      # pyflakes
+    "I",      # isort
+    "ASYNC",  # async/await best practices
+    "PLE",    # pylint errors
+]
+ignore = [
+    "E501",     # line too long (handled by formatter)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["infinity_filesystem"]
+
+[tool.ruff.format]
+indent-style = "space"
+quote-style = "single"
+line-ending = "lf"
+
+[tool.pyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"
+reportMissingTypeStubs = false
+reportMissingImports = "error"
+include = ["src", "tests"]
+exclude = ["**/node_modules", "**/__pycache__", "**/.*", ".venv", "build"]
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
