@@ -10,6 +10,7 @@ InfinitySystem 的路径与虚拟文件系统原语库（Python 3.12+，零依�
 - `MemoryFileSystem` + `MountTable`：纯内存后端与虚拟挂载命名空间；读写通过兼容 `io.RawIOBase` 的 `FileHandle` 完成，另提供 `read_bytes` / `write_bytes` 便捷函数。
 - `HostDirectory`：真实宿主目录读写后端，所有操作收容在根内；链接由后端内部解析，对外为纯树；**不是安全边界**，只防误操作与路径逃逸。构造函数只接受 `StandardPath`，原生路径需显式 `StandardPath.from_native(...)`。
 - `SqliteFileSystem`：把 SQLite 表只读映射成目录与行 JSON，可直接用于插件命名空间或 FUSE 挂载。
+- `CapabilityAware` / `CapabilityAwareMixin`：按路径探测大小写、写语义、原子性与 mtime 来源；能力结果是类型化对象，未实现的后端返回 typed `unknown()`。
 - `GlobPolicy` + `PolicyFileSystem`：按 glob 规则控制读/写访问的包装层，默认拒绝。
 - `OverlayFileSystem`：上层可写、下层只读的两层合并视图，删除用 whiteout，支持 upper/lower 优先策略；whiteout 默认持久化在上层的保留目录 `/.whiteouts/`。
 - 可选 `fuse` extra：把只读命名空间挂载成宿主目录，供任意进程访问；核心安装不引入 FUSE 依赖。
@@ -104,6 +105,34 @@ print(read_bytes(fs, StandardPath('/users/1.json')))
 
 表映射为目录，行映射为 `<row-key>.json`；有主键用主键，没有主键用 rowid。`/_meta/schema.sql` 与 `/_meta/tables.json` 提供元信息。第一版只读，BLOB 以 `{"$blob": "..."}` 形式出现。
 
+能力探测：
+
+```python
+from infinity_filesystem import (
+    AtomicityCapability,
+    CaseSensitivity,
+    CaseSensitivityCapability,
+    ClockKind,
+    MtimeCapability,
+    StandardPath,
+    Support,
+    probe_capability,
+)
+
+root = StandardPath('/')
+assert probe_capability(vfs, root, CaseSensitivityCapability).value in {
+    CaseSensitivity.SENSITIVE,
+    CaseSensitivity.INSENSITIVE,
+    CaseSensitivity.UNKNOWN,
+}
+atomicity = probe_capability(vfs, root, AtomicityCapability)
+assert atomicity.rename is Support.NO
+mtime = probe_capability(vfs, StandardPath('/src/app.infd'), MtimeCapability)
+assert mtime.clock in {ClockKind.WALL, ClockKind.LOGICAL, ClockKind.UNKNOWN}
+```
+
+能力探测是三态的：`UNKNOWN` 不等于不支持。`MemoryFileSystem` 的 mtime 是逻辑时钟，`HostDirectory` 是墙上时间；不要混用。挂载表/策略/Overlay 会按路径路由并组合能力，策略拒绝不改变后端能力本身。自定义后端可以继承 `CapabilityAwareMixin`，用 `@capability` 标注 handler 的返回类型；不需要默认实现的类直接实现 `probe`。
+
 路径值：
 
 ```python
@@ -144,6 +173,22 @@ uv run --extra fuse python examples/fuse_mount_json.py examples/fuse_namespace.e
 示例会把 JSON 中的 `host` / `memory` 挂载项临时组装成命名空间；`host.root` 为相对路径时相对清单文件所在目录解析。FUSE 适配目前只覆盖 Linux/macOS 等 POSIX 平台，不包含 Windows。
 
 > NixOS：`fuse3` 的库不在默认动态加载路径，且默认 output 是 `-bin`。仓库提供 `flake.nix`，其 devShell 用 `pkgs.lib.makeLibraryPath [ pkgs.fuse3 ]` 构造 `LD_LIBRARY_PATH`；先进入 `nix develop` 再启动 Python。`nixenv.toml` 已配置为自动进入该 devShell。只把 `fuse3` 加进 `home.packages` 或 `programs.nix-ld.libraries` 不会让 ctypes 找到它。
+
+## 代码布局
+
+```text
+src/infinity_filesystem/filesystem/
+├── protocol.py          # 后端 IO 协议、句柄、打开模式
+├── capabilities.py      # 能力探测协议与 @capability 注册
+├── helpers.py           # read_bytes / write_bytes
+└── backend/             # 具体实现与组合层
+    ├── memory.py
+    ├── host.py
+    ├── sqlite.py
+    ├── mount.py
+    ├── overlay.py
+    └── policy.py
+```
 
 ## 开发
 

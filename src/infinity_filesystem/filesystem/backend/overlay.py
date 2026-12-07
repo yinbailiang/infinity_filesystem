@@ -6,8 +6,9 @@ import hashlib
 import logging
 from collections.abc import Iterator
 from enum import StrEnum
+from typing import cast
 
-from ..errors import (
+from ...errors import (
     InfFsAlreadyExistsError,
     InfFsDirectoryNotEmptyError,
     InfFsError,
@@ -17,9 +18,17 @@ from ..errors import (
     InfFsNotFoundError,
     InfFsUnsupportedOperationError,
 )
-from ..path import AnyPath, StandardPath
-from .helpers import read_bytes, write_bytes
-from .protocol import (
+from ...path import AnyPath, StandardPath
+from ..capabilities import (
+    Capability,
+    CapabilityAwareMixin,
+    CaseSensitivity,
+    CaseSensitivityCapability,
+    is_write_capability,
+    probe_capability,
+)
+from ..helpers import read_bytes, write_bytes
+from ..protocol import (
     FileHandle,
     FileInfo,
     FileKind,
@@ -65,7 +74,7 @@ class OverlayStrategy(StrEnum):
     LOWER_WINS = 'lower_wins'
 
 
-class OverlayFileSystem:
+class OverlayFileSystem(CapabilityAwareMixin):
     """两层合并视图：写入只落到上层，删除下层条目时在上层保留 whiteout 标记。
 
     - 目录始终合并，文件/目录类型冲突时由 ``strategy`` 决定可见层；
@@ -285,6 +294,24 @@ class OverlayFileSystem:
         if upper_entry is None and lower_entry is not None and not mode & OpenMode.TRUNCATE:
             write_bytes(self._upper, path, read_bytes(self._lower, path))
         return self._upper.open(path, mode=mode)
+
+    def probe[TCap: Capability](self, path: StandardPath, capability: type[TCap]) -> TCap:
+        if capability is CaseSensitivityCapability:
+            upper = probe_capability(self._upper, path, CaseSensitivityCapability).value
+            lower = probe_capability(self._lower, path, CaseSensitivityCapability).value
+            if CaseSensitivity.INSENSITIVE in (upper, lower):
+                value = CaseSensitivity.INSENSITIVE
+            elif upper is CaseSensitivity.SENSITIVE and lower is CaseSensitivity.SENSITIVE:
+                value = CaseSensitivity.SENSITIVE
+            else:
+                value = CaseSensitivity.UNKNOWN
+            return cast(TCap, CaseSensitivityCapability(value))
+        if is_write_capability(capability):
+            return probe_capability(self._upper, path, capability)
+        resolved = self._resolve(path)
+        if resolved is None:
+            return capability.unsupported()
+        return probe_capability(resolved[0], path, capability)
 
     def _materialize_parents(self, path: StandardPath, *, create_missing: bool) -> None:
         parts = split_backend_path(path)

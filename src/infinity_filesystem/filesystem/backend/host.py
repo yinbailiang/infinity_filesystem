@@ -6,11 +6,12 @@ import errno
 import io
 import os
 import stat as stat_module
+import sys
 from collections.abc import Buffer, Callable, Iterator
 from pathlib import Path
 from typing import TypeVar
 
-from ..errors import (
+from ...errors import (
     InfFsAlreadyExistsError,
     InfFsDirectoryNotEmptyError,
     InfFsError,
@@ -22,8 +23,23 @@ from ..errors import (
     InfFsPermissionError,
     InfFsUnsupportedOperationError,
 )
-from ..path import StandardPath
-from .protocol import FileHandle, FileInfo, FileKind, OpenMode, split_backend_path, validate_open_mode
+from ...path import StandardPath
+from ..capabilities import (
+    AppendCapability,
+    AtomicityCapability,
+    CapabilityAwareMixin,
+    CaseSensitivity,
+    CaseSensitivityCapability,
+    ClockKind,
+    MtimeCapability,
+    RandomWriteCapability,
+    Support,
+    SymlinkCapability,
+    WritableCapability,
+    XattrCapability,
+    capability,
+)
+from ..protocol import FileHandle, FileInfo, FileKind, OpenMode, split_backend_path, validate_open_mode
 
 __all__ = ['HostDirectory']
 
@@ -145,7 +161,7 @@ class _HostHandle(FileHandle):
             self._file.close()
 
 
-class HostDirectory:
+class HostDirectory(CapabilityAwareMixin):
     """宿主目录读写后端。
 
     符号链接由后端内部解析，对外只暴露普通文件/目录；解析结果必须仍在根目录内，
@@ -255,6 +271,43 @@ class HostDirectory:
 
         file = self._call(path, _open)
         return _HostHandle(file, path.name, mode)
+
+    @capability
+    def _case_sensitivity(self, path: StandardPath) -> CaseSensitivityCapability:
+        if os.name == 'nt':
+            return CaseSensitivityCapability(CaseSensitivity.INSENSITIVE)
+        # APFS/HFS+ 的默认卷区分大小写与否随卷而定；不探测挂载参数时只能报告未知。
+        if sys.platform == 'darwin':
+            return CaseSensitivityCapability(CaseSensitivity.UNKNOWN)
+        return CaseSensitivityCapability(CaseSensitivity.SENSITIVE)
+
+    @capability
+    def _writable(self, path: StandardPath) -> WritableCapability:
+        return WritableCapability(Support.YES)
+
+    @capability
+    def _random_write(self, path: StandardPath) -> RandomWriteCapability:
+        return RandomWriteCapability(Support.YES)
+
+    @capability
+    def _append(self, path: StandardPath) -> AppendCapability:
+        return AppendCapability(Support.YES)
+
+    @capability
+    def _atomicity(self, path: StandardPath) -> AtomicityCapability:
+        return AtomicityCapability(Support.NO, Support.NO, Support.YES)
+
+    @capability
+    def _symlink(self, path: StandardPath) -> SymlinkCapability:
+        return SymlinkCapability(Support.NO)
+
+    @capability
+    def _xattr(self, path: StandardPath) -> XattrCapability:
+        return XattrCapability(Support.NO)
+
+    @capability
+    def _mtime(self, path: StandardPath) -> MtimeCapability:
+        return MtimeCapability(Support.YES, ClockKind.WALL, settable=Support.NO)
 
     def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
         resolved = self._resolve(path, must_exist=False)

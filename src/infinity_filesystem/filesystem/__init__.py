@@ -2,19 +2,43 @@
 
 from __future__ import annotations
 
-from .helpers import read_bytes, write_bytes
-from .host import HostDirectory
-from .memory import MemoryFileSystem
-from .mount import Mount, MountTable
-from .overlay import OverlayFileSystem, OverlayStrategy
-from .policy import (
+from .backend import (
     Access,
     AccessPolicy,
     GlobPolicy,
     GlobRule,
+    HostDirectory,
+    MemoryFileSystem,
+    Mount,
+    MountTable,
+    OverlayFileSystem,
+    OverlayStrategy,
     PolicyFileSystem,
     ReadOnlyPolicyFileSystem,
+    SqliteFileSystem,
 )
+from .capabilities import (
+    AppendCapability,
+    AtomicityCapability,
+    Capability,
+    CapabilityAware,
+    CapabilityAwareMixin,
+    CaseSensitivity,
+    CaseSensitivityCapability,
+    ClockKind,
+    MtimeCapability,
+    RandomWriteCapability,
+    Support,
+    SupportCapability,
+    SymlinkCapability,
+    WritableCapability,
+    XattrCapability,
+    capability,
+    is_write_capability,
+    probe_capability,
+    supports_capability,
+)
+from .helpers import read_bytes, write_bytes
 from .protocol import (
     FileHandle,
     FileInfo,
@@ -24,11 +48,18 @@ from .protocol import (
     WritableFileSystem,
     validate_open_mode,
 )
-from .sqlite import SqliteFileSystem
 
 __all__ = [
     'Access',
     'AccessPolicy',
+    'AppendCapability',
+    'AtomicityCapability',
+    'Capability',
+    'CapabilityAware',
+    'CapabilityAwareMixin',
+    'CaseSensitivity',
+    'CaseSensitivityCapability',
+    'ClockKind',
     'FileHandle',
     'FileInfo',
     'FileKind',
@@ -38,15 +69,26 @@ __all__ = [
     'MemoryFileSystem',
     'Mount',
     'MountTable',
+    'MtimeCapability',
     'OpenMode',
     'OverlayFileSystem',
     'OverlayStrategy',
     'PolicyFileSystem',
+    'RandomWriteCapability',
     'ReadOnlyPolicyFileSystem',
     'ReadableFileSystem',
     'SqliteFileSystem',
+    'Support',
+    'SupportCapability',
+    'SymlinkCapability',
+    'WritableCapability',
     'WritableFileSystem',
+    'XattrCapability',
+    'capability',
+    'is_write_capability',
+    'probe_capability',
     'read_bytes',
+    'supports_capability',
     'validate_open_mode',
     'write_bytes',
 ]

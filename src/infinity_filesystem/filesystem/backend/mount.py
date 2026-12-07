@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import TypeVar, cast
 
-from ..errors import (
+from ...errors import (
     InfFsError,
     InfFsInvalidPathError,
     InfFsMountConflictError,
@@ -15,8 +15,18 @@ from ..errors import (
     InfFsReadOnlyError,
     InfFsUnsupportedOperationError,
 )
-from ..path import StandardPath
-from .protocol import (
+from ...path import StandardPath
+from ..capabilities import (
+    Capability,
+    CapabilityAwareMixin,
+    CaseSensitivity,
+    CaseSensitivityCapability,
+    Support,
+    WritableCapability,
+    is_write_capability,
+    probe_capability,
+)
+from ..protocol import (
     FileHandle,
     FileInfo,
     FileKind,
@@ -60,7 +70,7 @@ def _normalize(path: StandardPath) -> StandardPath:
     return StandardPath('/' + '/'.join(stack)) if stack else StandardPath('/')
 
 
-class MountTable:
+class MountTable(CapabilityAwareMixin):
     """虚拟命名空间挂载表；自身实现读写文件系统协议。"""
 
     def __init__(self) -> None:
@@ -182,6 +192,32 @@ class MountTable:
             entries[name] = FileInfo(name=name, kind=FileKind.DIRECTORY, size=None)
         for name in sorted(entries):
             yield entries[name]
+
+    def probe[TCap: Capability](self, path: StandardPath, capability: type[TCap]) -> TCap:
+        if capability is CaseSensitivityCapability:
+            values = [
+                probe_capability(mount.filesystem, mount.point, CaseSensitivityCapability).value
+                for mount in self._mounts.values()
+            ]
+            if any(value is CaseSensitivity.INSENSITIVE for value in values):
+                value = CaseSensitivity.INSENSITIVE
+            elif values and all(value is CaseSensitivity.SENSITIVE for value in values):
+                value = CaseSensitivity.SENSITIVE
+            else:
+                value = CaseSensitivity.UNKNOWN
+            return cast(TCap, CaseSensitivityCapability(value))
+        normalized = _normalize(path)
+        routed = self._route(normalized.parts)
+        if routed is None:
+            return capability.unsupported()
+        mount, local = routed
+        if mount.readonly and is_write_capability(capability):
+            return capability.unsupported()
+        if capability is WritableCapability:
+            if not isinstance(mount.filesystem, WritableFileSystem):
+                return capability.unsupported()
+            return cast(TCap, WritableCapability(Support.YES))
+        return probe_capability(mount.filesystem, local, capability)
 
     def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
         validate_open_mode(mode)

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-from ..errors import (
+from ...errors import (
     InfFsError,
     InfFsIOError,
     InfFsIsADirectoryError,
@@ -20,8 +20,23 @@ from ..errors import (
     InfFsNotFoundError,
     InfFsUnsupportedOperationError,
 )
-from ..path import StandardPath
-from .protocol import FileHandle, FileInfo, FileKind, OpenMode, split_backend_path, validate_open_mode
+from ...path import StandardPath
+from ..capabilities import (
+    AppendCapability,
+    AtomicityCapability,
+    CapabilityAwareMixin,
+    CaseSensitivity,
+    CaseSensitivityCapability,
+    ClockKind,
+    MtimeCapability,
+    RandomWriteCapability,
+    Support,
+    SymlinkCapability,
+    WritableCapability,
+    XattrCapability,
+    capability,
+)
+from ..protocol import FileHandle, FileInfo, FileKind, OpenMode, split_backend_path, validate_open_mode
 
 __all__ = ['SqliteFileSystem']
 
@@ -139,7 +154,7 @@ class _SqliteHandle(FileHandle):
             self._buffer.close()
 
 
-class SqliteFileSystem:
+class SqliteFileSystem(CapabilityAwareMixin):
     """把 SQLite 数据库映射成只读文件系统。
 
     布局::
@@ -407,6 +422,38 @@ class SqliteFileSystem:
             raise self._not_a_directory(path)
         for key in sorted(self._iter_keys(table)):
             yield FileInfo(name=key + _ROW_SUFFIX, kind=FileKind.FILE, size=None, mtime_ns=self._mtime_ns)
+
+    @capability
+    def _case_sensitivity(self, path: StandardPath) -> CaseSensitivityCapability:
+        return CaseSensitivityCapability(CaseSensitivity.SENSITIVE)
+
+    @capability
+    def _writable(self, path: StandardPath) -> WritableCapability:
+        return WritableCapability(Support.NO)
+
+    @capability
+    def _random_write(self, path: StandardPath) -> RandomWriteCapability:
+        return RandomWriteCapability(Support.NO)
+
+    @capability
+    def _append(self, path: StandardPath) -> AppendCapability:
+        return AppendCapability(Support.NO)
+
+    @capability
+    def _atomicity(self, path: StandardPath) -> AtomicityCapability:
+        return AtomicityCapability(Support.NO, Support.NO, Support.NO)
+
+    @capability
+    def _symlink(self, path: StandardPath) -> SymlinkCapability:
+        return SymlinkCapability(Support.NO)
+
+    @capability
+    def _xattr(self, path: StandardPath) -> XattrCapability:
+        return XattrCapability(Support.NO)
+
+    @capability
+    def _mtime(self, path: StandardPath) -> MtimeCapability:
+        return MtimeCapability(Support.YES, ClockKind.WALL, settable=Support.NO)
 
     def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
         validate_open_mode(mode)

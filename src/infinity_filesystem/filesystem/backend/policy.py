@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from ..errors import InfFsPermissionError, InfFsUnsupportedOperationError
-from ..path import StandardPath
-from .protocol import (
+from ...errors import InfFsPermissionError, InfFsUnsupportedOperationError
+from ...path import StandardPath
+from ..capabilities import Capability, CapabilityAwareMixin, is_write_capability, probe_capability
+from ..protocol import (
     FileHandle,
     FileInfo,
     OpenMode,
@@ -146,7 +147,7 @@ def _iter_allowed(policy: AccessPolicy, path: StandardPath, entries: Iterable[Fi
             yield info
 
 
-class ReadOnlyPolicyFileSystem:
+class ReadOnlyPolicyFileSystem(CapabilityAwareMixin):
     """只读策略包装：只暴露 ``ReadableFileSystem`` 能力。"""
 
     __slots__ = ('_inner', '_policy')
@@ -173,8 +174,13 @@ class ReadOnlyPolicyFileSystem:
         _check(self._policy, path, Access.READ)
         return self._inner.open(path, mode=mode)
 
+    def probe[TCap: Capability](self, path: StandardPath, capability: type[TCap]) -> TCap:
+        if is_write_capability(capability):
+            return capability.unsupported()
+        return probe_capability(self._inner, path, capability)
 
-class PolicyFileSystem:
+
+class PolicyFileSystem(CapabilityAwareMixin):
     """读写策略包装：只接受可写后端。"""
 
     __slots__ = ('_inner', '_policy')
@@ -201,6 +207,9 @@ class PolicyFileSystem:
         if mode & OpenMode.WRITE:
             _check(self._policy, path, Access.WRITE)
         return self._inner.open(path, mode=mode)
+
+    def probe[TCap: Capability](self, path: StandardPath, capability: type[TCap]) -> TCap:
+        return probe_capability(self._inner, path, capability)
 
     def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
         _check(self._policy, path, Access.WRITE)

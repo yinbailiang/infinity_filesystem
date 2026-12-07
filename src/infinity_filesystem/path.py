@@ -89,7 +89,7 @@ class StandardPath:
     - **值语义**（``str()`` / ``repr()`` / ``bytes()`` / ``==`` / ``hash()`` / ``parts``
       等）永远是语言内 POSIX 形式（Windows 盘符为 ``/c/...``），跨平台稳定；
     - 本类型只描述路径，不访问文件系统；IO 由
-      :class:`~infinity_filesystem.filesystem.mount.MountTable` 与文件系统后端提供。
+      :class:`~infinity_filesystem.filesystem.MountTable` 与文件系统后端提供。
 
     本类型**刻意不实现** ``os.PathLike``：统一只暴露一种路径表示，避免
     ``str(p)`` 与 ``os.fspath(p)`` 在 Windows 上给出两种不同路径的歧义。

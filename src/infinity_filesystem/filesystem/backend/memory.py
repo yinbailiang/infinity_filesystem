@@ -6,7 +6,7 @@ import io
 from collections.abc import Buffer, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 
-from ..errors import (
+from ...errors import (
     InfFsAlreadyExistsError,
     InfFsDirectoryNotEmptyError,
     InfFsIOError,
@@ -15,9 +15,24 @@ from ..errors import (
     InfFsNotFoundError,
     InfFsUnsupportedOperationError,
 )
-from ..path import StandardPath
-from .protocol import FileHandle, FileInfo, FileKind, OpenMode, validate_open_mode
-from .protocol import split_backend_path as _split
+from ...path import StandardPath
+from ..capabilities import (
+    AppendCapability,
+    AtomicityCapability,
+    CapabilityAwareMixin,
+    CaseSensitivity,
+    CaseSensitivityCapability,
+    ClockKind,
+    MtimeCapability,
+    RandomWriteCapability,
+    Support,
+    SymlinkCapability,
+    WritableCapability,
+    XattrCapability,
+    capability,
+)
+from ..protocol import FileHandle, FileInfo, FileKind, OpenMode, validate_open_mode
+from ..protocol import split_backend_path as _split
 
 __all__ = ['MemoryFileSystem']
 
@@ -150,7 +165,7 @@ class _MemoryHandle(FileHandle):
         return FileInfo(name=self._name, kind=FileKind.FILE, size=len(self._node.data), mtime_ns=self._node.mtime_ns)
 
 
-class MemoryFileSystem:
+class MemoryFileSystem(CapabilityAwareMixin):
     """纯内存、零宿主依赖的读写后端；不保证线程安全。
 
     ``mtime_ns`` 由实例内单调时钟生成：每次写入 / 创建 / 删除都会更新
@@ -265,6 +280,39 @@ class MemoryFileSystem:
                 self._touch(node)
                 self._touch(parent)
         return _MemoryHandle(node, name, mode=mode, touch=self._touch)
+
+    @capability
+    def _case_sensitivity(self, path: StandardPath) -> CaseSensitivityCapability:
+        value = CaseSensitivity.SENSITIVE if self.case_sensitive else CaseSensitivity.INSENSITIVE
+        return CaseSensitivityCapability(value)
+
+    @capability
+    def _writable(self, path: StandardPath) -> WritableCapability:
+        return WritableCapability(Support.YES)
+
+    @capability
+    def _random_write(self, path: StandardPath) -> RandomWriteCapability:
+        return RandomWriteCapability(Support.YES)
+
+    @capability
+    def _append(self, path: StandardPath) -> AppendCapability:
+        return AppendCapability(Support.YES)
+
+    @capability
+    def _atomicity(self, path: StandardPath) -> AtomicityCapability:
+        return AtomicityCapability(Support.NO, Support.NO, Support.YES)
+
+    @capability
+    def _symlink(self, path: StandardPath) -> SymlinkCapability:
+        return SymlinkCapability(Support.NO)
+
+    @capability
+    def _xattr(self, path: StandardPath) -> XattrCapability:
+        return XattrCapability(Support.NO)
+
+    @capability
+    def _mtime(self, path: StandardPath) -> MtimeCapability:
+        return MtimeCapability(Support.YES, ClockKind.LOGICAL, settable=Support.NO)
 
     def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
         parts = _split(path)
