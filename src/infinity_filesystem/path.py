@@ -1,12 +1,13 @@
-from __future__ import annotations
-
 import os
-import sys
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
-__all__ = ['StandardPath', 'is_valid_posix_path', 'native_to_posix', 'posix_to_native']
+from .environment import is_windows
 
-StrPath = str | os.PathLike[str]
+__all__ = ['AnyPath', 'StandardPath', 'is_valid_posix_path', 'native_to_posix', 'posix_to_native']
+
+type StrPath = str | os.PathLike[str] | PurePath
+# 入口宽松、VFS 层严格：AnyPath 只用于构造/拼接入口（见 ADR-0001 决策 13）
+type AnyPath = str | os.PathLike[str] | StandardPath
 
 
 def is_valid_posix_path(s: str) -> bool:
@@ -15,6 +16,9 @@ def is_valid_posix_path(s: str) -> bool:
     - 非空
     - 无 NUL 字符（:class:`PurePosixPath` 拒绝）
     - 可被 :class:`PurePosixPath` 解析
+
+    注意：本函数面向 FS 边界校验；而 ``StandardPath('')`` 会得到 ``'.'``
+    （path 层宽松、允许可拼接的中阀值），两者语义不同。
     """
     if not s or '\x00' in s:
         return False
@@ -25,11 +29,6 @@ def is_valid_posix_path(s: str) -> bool:
         return False
 
 
-def _is_windows(platform: str | None = None) -> bool:
-    """是否按 Windows 语义解释路径（``platform`` 可注入，便于跨平台测试）。"""
-    return (platform or sys.platform).lower().startswith('win')
-
-
 def posix_to_native(path: str, *, platform: str | None = None) -> Path:
     """语言内 POSIX 路径 → 当前平台原生 Path。
 
@@ -37,7 +36,7 @@ def posix_to_native(path: str, *, platform: str | None = None) -> Path:
     - Windows：``/c/foo/bar`` → ``C:/foo/bar``（盘符转大写）；相对路径由 pathlib 转换分隔符
     - ``platform`` 可注入（默认 ``sys.platform``），便于跨平台测试
     """
-    if not _is_windows(platform):
+    if not is_windows(platform):
         return Path(path)
     pure = PurePosixPath(path)
     parts = pure.parts
@@ -53,9 +52,16 @@ def native_to_posix(path: StrPath, *, platform: str | None = None) -> str:
 
     - POSIX：直接 :meth:`pathlib.PurePath.as_posix`；反斜杠是合法文件名字符，不参与分隔
     - Windows：``C:/foo/bar`` → ``/c/foo/bar``；UNC / 设备路径无法映射，抛 :class:`ValueError`
+    - 与平台语义错配的 :class:`PureWindowsPath`（在 POSIX 下）或
+      :class:`PurePosixPath`（在 Windows 下）直接抛 :class:`ValueError`，不做静默解释
     """
     raw = os.fspath(path)
-    if not _is_windows(platform):
+    windows = is_windows(platform)
+    if isinstance(path, PureWindowsPath) and not windows:
+        raise ValueError(f'POSIX 语义下不接受 PureWindowsPath：{raw!r}')
+    if isinstance(path, PurePosixPath) and windows:
+        raise ValueError(f'Windows 语义下不接受 PurePosixPath：{raw!r}')
+    if not windows:
         return Path(raw).as_posix()
     win = PureWindowsPath(raw)
     drive = win.drive
@@ -71,14 +77,18 @@ def native_to_posix(path: StrPath, *, platform: str | None = None) -> str:
 def _to_language(value: AnyPath) -> str:
     """统一为语言内 POSIX 字符串。
 
-    规则：:class:`StandardPath` 取语言形式；``str`` / 其它 ``os.PathLike`` 文本视为
-    语言内路径；其它 :class:`pathlib.PurePath` 视为**原生**路径，转换为语言形式。
+    规则：
+
+    - :class:`StandardPath` 取语言形式；
+    - ``str`` 参数视为**语言内**路径（来源是 OS 时应改用 ``from_native``）；
+    - ``os.PathLike``（含 :class:`pathlib.PurePath`）按 ``os.fspath`` 协议视为
+      **原生**路径，再经 :func:`native_to_posix` 转换。
     """
     if isinstance(value, StandardPath):
         return str(value)
-    if isinstance(value, PurePath):
-        return native_to_posix(value)
-    return os.fspath(value)
+    if isinstance(value, str):
+        return value
+    return native_to_posix(value)
 
 
 class StandardPath:
@@ -86,14 +96,25 @@ class StandardPath:
 
     核心不变量：
 
-    - **值语义**（``str()`` / ``repr()`` / ``bytes()`` / ``==`` / ``hash()`` / ``parts``
-      等）永远是语言内 POSIX 形式（Windows 盘符为 ``/c/...``），跨平台稳定；
+    - **值语义**（``str()`` / ``repr()`` / ``==`` / ``hash()`` / ``parts`` 等）永远是
+      语言内 POSIX 形式（Windows 盘符为 ``/c/...``），跨平台稳定；
     - 本类型只描述路径，不访问文件系统；IO 由
       :class:`~infinity_filesystem.filesystem.MountTable` 与文件系统后端提供。
 
-    本类型**刻意不实现** ``os.PathLike``：统一只暴露一种路径表示，避免
-    ``str(p)`` 与 ``os.fspath(p)`` 在 Windows 上给出两种不同路径的歧义。
-    需要宿主原生路径时显式转换：``p.to_native()``。
+    本类型**刻意不实现** ``os.PathLike``（也不提供 ``__bytes__``）：统一只暴露
+    一种路径表示，避免 ``str(p)``、``os.fspath(p)``、``bytes(p)`` 在 Windows 上
+    给出多种不同路径的歧义。需要原生形式时显式转换：``p.to_native()`` /
+    ``StandardPath.from_native(...)``。
+
+    入口约定：
+
+    - 构造参数中的 ``str`` 视为**语言内**路径；来自 OS 的字符串（``sys.argv`` /
+      环境变量 / 套接字）请使用 :meth:`from_native`；
+    - ``os.PathLike``（含 :class:`pathlib.PurePath`）按 ``os.fspath`` 协议视为
+      **原生**路径；与平台错配的 :class:`PureWindowsPath` / :class:`PurePosixPath`
+      会抛 :class:`ValueError`；
+    - ``.drive`` 恒为空（语言内没有盘符概念，盘符是普通路径段 ``parts[1]``）；
+    - 语言内路径不折叠 ``..``；拒绝或解析 ``..`` 是后端 / capability 层的职责。
 
     使用示例::
 
@@ -129,9 +150,6 @@ class StandardPath:
         return obj
 
     # ---- 协议 ----
-
-    def __bytes__(self) -> bytes:
-        return os.fsencode(str(self._path))
 
     def __str__(self) -> str:
         return str(self._path)
@@ -181,6 +199,7 @@ class StandardPath:
 
     @property
     def drive(self) -> str:
+        """恒为空字符串；盘符在语言内是普通路径段（``parts[1]``）。"""
         return self._path.drive
 
     @property
@@ -242,6 +261,3 @@ class StandardPath:
 
     def as_posix(self) -> str:
         return str(self._path)
-
-
-AnyPath = str | os.PathLike[str] | StandardPath

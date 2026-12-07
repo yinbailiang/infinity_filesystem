@@ -1,94 +1,116 @@
-"""后端协议契约测试。"""
+"""文件系统能力协议测试：注册、探测、获取与 acquire DSL。"""
 
-from __future__ import annotations
-
-import io
-from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any, cast
 
 import pytest
 
+from infinity_filesystem import InfFsNotFoundError, InfFsUnsupportedOperationError, StandardPath
 from infinity_filesystem.filesystem import (
-    FileHandle,
-    FileInfo,
-    FileKind,
-    MemoryFileSystem,
-    OpenMode,
-    ReadableFileSystem,
-    WritableFileSystem,
-    validate_open_mode,
+    Absent,
+    Capability,
+    FileSystemMixin,
+    Known,
+    Unknown,
+    Unsupported,
+    acquire,
+    capability,
 )
-from infinity_filesystem.path import StandardPath
+
+PATH = StandardPath('/probe')
 
 
-class _ReadOnly:
-    def stat(self, path: StandardPath) -> FileInfo:
-        raise NotImplementedError
-
-    def iterdir(self, path: StandardPath) -> Iterator[FileInfo]:
-        raise NotImplementedError
-
-    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
-        raise NotImplementedError
+@dataclass(frozen=True)
+class ReadBytesCapability(Capability):
+    data: bytes
 
 
-def test_memory_backend_satisfies_protocols() -> None:
-    fs = MemoryFileSystem()
-    assert isinstance(fs, ReadableFileSystem)
-    assert isinstance(fs, WritableFileSystem)
+@dataclass(frozen=True)
+class SizeCapability(Capability):
+    size: int
 
 
-def test_read_only_backend_is_not_writable() -> None:
-    fs = _ReadOnly()
-    assert isinstance(fs, ReadableFileSystem)
-    assert not isinstance(fs, WritableFileSystem)
+@dataclass(frozen=True)
+class RejectedCapability(Capability):
+    reason: str
 
 
-def test_file_info_fields() -> None:
-    info = FileInfo(name='app.infd', kind=FileKind.FILE, size=3)
-    assert info.name == 'app.infd'
-    assert info.kind is FileKind.FILE
-    assert info.size == 3
-    assert info.mtime_ns is None
+class FakeFileSystem(FileSystemMixin):
+    @capability
+    def _read_bytes(self, path: StandardPath) -> ReadBytesCapability:
+        return ReadBytesCapability(kind='read-bytes', data=str(path).encode())
+
+    @capability
+    def _size(self, path: StandardPath) -> SizeCapability:
+        return SizeCapability(kind='size', size=len(str(path)))
+
+    @capability
+    def _rejected(self, path: StandardPath) -> RejectedCapability:
+        raise InfFsUnsupportedOperationError('backend rejects', path=path)
 
 
-def test_file_kind_does_not_expose_symlink() -> None:
-    assert not hasattr(FileKind, 'SYMLINK')
+class DerivedFileSystem(FakeFileSystem):
+    """继承已注册的能力 handler。"""
 
 
-@pytest.mark.parametrize(
-    'mode',
-    [
-        OpenMode(0),
-        OpenMode.TRUNCATE,
-        OpenMode.CREATE,
-        OpenMode.APPEND,
-        OpenMode.EXCLUSIVE,
-        OpenMode.TRUNCATE | OpenMode.APPEND | OpenMode.WRITE,
-        OpenMode.EXCLUSIVE | OpenMode.WRITE,
-    ],
-)
-def test_invalid_open_modes_are_rejected(mode: OpenMode) -> None:
-    with pytest.raises(ValueError):
-        validate_open_mode(mode)
+def test_probe_returns_known_for_registered_handler() -> None:
+    result = FakeFileSystem().probe_capability(PATH, ReadBytesCapability)
+    assert isinstance(result, Known)
+    assert result.capability == ReadBytesCapability(kind='read-bytes', data=b'/probe')
 
 
-def test_valid_open_modes() -> None:
-    for mode in (
-        OpenMode.READ,
-        OpenMode.READ_WRITE,
-        OpenMode.WRITE,
-        OpenMode.WRITE_TRUNCATE,
-        OpenMode.APPEND_CREATE,
-        OpenMode.READ | OpenMode.WRITE | OpenMode.CREATE | OpenMode.EXCLUSIVE,
-    ):
-        validate_open_mode(mode)
+def test_probe_returns_unknown_for_unregistered_capability() -> None:
+    assert isinstance(FakeFileSystem().probe_capability(PATH, Capability), Unknown)
 
 
-def test_memory_handle_is_standard_raw_io() -> None:
-    fs = MemoryFileSystem({StandardPath('/a.bin'): b'hello'})
-    with fs.open(StandardPath('/a.bin')) as handle:
-        assert isinstance(handle, io.RawIOBase)
-        assert handle.readable()
-        assert not handle.writable()
-        assert handle.seekable()
-        assert io.BufferedReader(handle).read() == b'hello'
+def test_probe_returns_unsupported_when_handler_rejects() -> None:
+    assert isinstance(FakeFileSystem().probe_capability(PATH, RejectedCapability), Unsupported)
+
+
+def test_probe_returns_absent_when_path_missing() -> None:
+    class MissingFileSystem(FileSystemMixin):
+        @capability
+        def _read_bytes(self, path: StandardPath) -> ReadBytesCapability:
+            raise InfFsNotFoundError('missing', path=path)
+
+    assert isinstance(MissingFileSystem().probe_capability(PATH, ReadBytesCapability), Absent)
+
+
+def test_probe_sees_inherited_handlers() -> None:
+    result = DerivedFileSystem().probe_capability(PATH, SizeCapability)
+    assert isinstance(result, Known)
+    assert result.capability.size == len('/probe')
+
+
+def test_acquire_returns_bound_capability() -> None:
+    assert FakeFileSystem().acquire_capability(PATH, ReadBytesCapability).data == b'/probe'
+
+
+def test_acquire_raises_for_unregistered_capability() -> None:
+    with pytest.raises(InfFsUnsupportedOperationError) as excinfo:
+        FakeFileSystem().acquire_capability(PATH, Capability)
+    assert excinfo.value.path == PATH
+
+
+def test_acquire_propagates_handler_rejection() -> None:
+    with pytest.raises(InfFsUnsupportedOperationError):
+        FakeFileSystem().acquire_capability(PATH, RejectedCapability)
+
+
+def test_acquire_dsl_returns_tuple_in_request_order() -> None:
+    read, size = acquire[ReadBytesCapability, SizeCapability](FakeFileSystem())(PATH)
+    assert read.data == b'/probe'
+    assert size.size == len('/probe')
+
+
+def test_capability_decorator_rejects_non_capability_return() -> None:
+    def bad_handler(self: object, path: StandardPath) -> bytes:
+        return b''
+
+    with pytest.raises(TypeError):
+        capability(cast(Any, bad_handler))
+
+
+def test_functional_subclass_cannot_be_instantiated_directly() -> None:
+    with pytest.raises(NotImplementedError):
+        cast(Any, acquire)(FakeFileSystem())

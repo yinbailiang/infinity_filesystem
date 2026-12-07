@@ -1,125 +1,216 @@
-"""VFS 后端协议、打开模式与文件句柄。"""
+"""文件系统能力协议：探测结果信封、能力注册与获取契约。"""
 
-from __future__ import annotations
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import (
+    Any,
+    ClassVar,
+    Protocol,
+    Self,
+    TypeAliasType,
+    cast,
+    get_type_hints,
+    runtime_checkable,
+)
 
-import enum
-import io
-from collections.abc import Iterator
-from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, Protocol, runtime_checkable
-
-from ..errors import InfFsInvalidPathError
+from ..errors import (
+    InfFsInvalidPathError,
+    InfFsNotADirectoryError,
+    InfFsNotFoundError,
+    InfFsUnsupportedOperationError,
+)
 from ..path import StandardPath
 
-__all__ = [
-    'FileHandle',
-    'FileInfo',
-    'FileKind',
-    'OpenMode',
-    'ReadableFileSystem',
-    'WritableFileSystem',
-    'validate_open_mode',
-]
+
+@dataclass(frozen=True)
+class Capability:
+    """能力基类。
+
+    资源型能力（持有 fd/句柄）通过 ``_closer`` 挂清理函数，``close()`` 幂等；
+    ``with capability:`` 退出时自动关闭。无资源的能力（内存后端、纯函数能力）
+    ``close()`` 为 no-op。
+    """
+
+    kind: str
+    _closer: Callable[[], None] | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def close(self) -> None:
+        closer = self._closer
+        if closer is not None:
+            closer()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
-def split_backend_path(path: StandardPath) -> tuple[str, ...]:
-    """校验后端本地绝对路径并返回分量（不含根）。"""
-    if not path.is_absolute():
-        raise InfFsInvalidPathError('后端路径必须是绝对路径', path=path)
-    if '\x00' in str(path):
-        raise InfFsInvalidPathError('路径不得包含 NUL', path=path)
-    parts = path.parts[1:]
-    if '..' in parts:
-        raise InfFsInvalidPathError('后端路径不得包含 ..', path=path)
-    return parts
+@dataclass(frozen=True)
+class Known[TCapability: Capability]:
+    """已取得具体能力实例。"""
+
+    capability: TCapability
 
 
-def is_case_sensitive(fs: object) -> bool:
-    """后端是否区分大小写；未声明 ``case_sensitive`` 时视为区分（保守）。"""
-    return bool(getattr(fs, 'case_sensitive', True))
+@dataclass(frozen=True)
+class Unknown:
+    """后端没有提供该能力的信息；不等同于不支持。"""
 
 
-class FileKind(StrEnum):
-    """文件系统条目类型；链接由后端解析，不作为独立类型暴露。"""
-
-    FILE = 'file'
-    DIRECTORY = 'directory'
-    OTHER = 'other'
+@dataclass(frozen=True)
+class Unsupported:
+    """后端明确不支持该能力。"""
 
 
-@dataclass(frozen=True, slots=True)
-class FileInfo:
-    """条目元数据；``name`` 不含路径。"""
-
-    name: str
-    kind: FileKind
-    size: int | None
-    mtime_ns: int | None = None
+@dataclass(frozen=True)
+class Absent:
+    """目标路径不存在或无法解析；不等于能力不支持。"""
 
 
-class OpenMode(enum.Flag):
-    """打开模式位标志；组合语义与 POSIX open 标志一致。"""
-
-    READ = enum.auto()
-    WRITE = enum.auto()
-    CREATE = enum.auto()
-    TRUNCATE = enum.auto()
-    APPEND = enum.auto()
-    EXCLUSIVE = enum.auto()
-
-    READ_WRITE = READ | WRITE
-    WRITE_TRUNCATE = WRITE | CREATE | TRUNCATE
-    APPEND_CREATE = WRITE | CREATE | APPEND
+type ProbeResult[TCapability: Capability] = Known[TCapability] | Unknown | Unsupported | Absent
 
 
-def validate_open_mode(mode: Any) -> None:
-    """校验模式组合；非法组合抛 :class:`ValueError`。"""
-    if not isinstance(mode, OpenMode):
-        raise TypeError('mode 必须是 OpenMode')
-    if not mode & (OpenMode.READ | OpenMode.WRITE):
-        raise ValueError('open mode 必须包含 READ 或 WRITE')
-    if mode & (OpenMode.CREATE | OpenMode.TRUNCATE | OpenMode.EXCLUSIVE) and not mode & OpenMode.WRITE:
-        raise ValueError('CREATE / TRUNCATE / EXCLUSIVE 需要 WRITE')
-    if mode & OpenMode.APPEND and not mode & OpenMode.WRITE:
-        raise ValueError('APPEND 需要 WRITE')
-    if mode & OpenMode.TRUNCATE and mode & OpenMode.APPEND:
-        raise ValueError('TRUNCATE 与 APPEND 不能同时使用')
-    if mode & OpenMode.EXCLUSIVE and not mode & OpenMode.CREATE:
-        raise ValueError('EXCLUSIVE 需要 CREATE')
+@runtime_checkable
+class FileSystem(Protocol):
+    """文件系统"""
+
+    def probe_capability[TCapability: Capability](
+        self, path: StandardPath, capability: type[TCapability]
+    ) -> ProbeResult[TCapability]:
+        """探测绑定 ``path`` 的能力；不支持的能力返回 ``Unsupported``，未知的能力返回 ``Unknown``。"""
+        ...
+
+    def acquire_capability[TCapability: Capability](
+        self, path: StandardPath, capability: type[TCapability]
+    ) -> TCapability:
+        """获取绑定 ``path`` 的能力, 失败抛异常。"""
+        ...
 
 
-class FileHandle(io.RawIOBase):
-    """二进制文件句柄基类，兼容 :class:`io.RawIOBase`。
+type Handler[TFileSystem: FileSystem, TCapability: Capability] = Callable[[TFileSystem, StandardPath], TCapability]
 
-    可直接交给 :class:`io.BufferedReader` / :class:`io.TextIOWrapper`；
-    ``stat`` 是扩展能力，返回打开对象的实时元数据。
+
+def _capability_type(annotation: object) -> type[Capability] | None:
+    """解析 handler 的返回注解，确认它是 ``Capability`` 的 dataclass 子类。"""
+    if isinstance(annotation, TypeAliasType):
+        annotation = annotation.__value__
+    if isinstance(annotation, type) and issubclass(annotation, Capability):
+        return annotation
+    return None
+
+
+def capability[TFileSystem: FileSystem, TCapability: Capability](
+    func: Handler[TFileSystem, TCapability],
+) -> Handler[TFileSystem, TCapability]:
+    """从返回注解推断能力 dataclass，并标记为能力 handler。"""
+    try:
+        hints = get_type_hints(func)
+    except NameError as exc:
+        raise TypeError(f'{func.__qualname__} 的能力返回类型无法解析') from exc
+    result = _capability_type(hints.get('return'))
+    if result is None:
+        raise TypeError(f'{func.__qualname__} 必须标注返回 Capability 的 dataclass 子类')
+    setattr(func, '__capability__', result)
+    return func
+
+
+class FileSystemMixin(FileSystem):
+    """可选默认实现：收集 ``@capability`` 方法，并把能力实例包进 ``Known``。"""
+
+    __slots__ = ()
+
+    _handlers: ClassVar[dict[type[Capability], Handler[FileSystemMixin, Capability]]] = {}
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        handlers = dict(cls._handlers)
+        for member in cls.__dict__.values():
+            target = getattr(member, '__capability__', None)
+            if isinstance(target, type) and issubclass(target, Capability):
+                if not callable(member):
+                    raise TypeError(f'{cls.__name__} 的能力 handler 必须是方法')
+                handlers[target] = cast(Handler[FileSystemMixin, Capability], member)
+        cls._handlers = handlers
+
+    def probe_capability[TCapability: Capability](
+        self, path: StandardPath, capability: type[TCapability]
+    ) -> ProbeResult[TCapability]:
+        handler = self._handlers.get(capability)
+        if handler is None:
+            return Unknown()
+        try:
+            return Known(capability=cast(TCapability, handler(self, path)))
+        except InfFsUnsupportedOperationError:
+            return Unsupported()
+        except InfFsNotFoundError, InfFsNotADirectoryError, InfFsInvalidPathError:
+            return Absent()
+
+    def acquire_capability[TCapability: Capability](
+        self, path: StandardPath, capability: type[TCapability]
+    ) -> TCapability:
+        """获取绑定 ``path`` 的能力实例；缺失 handler 时抛异常。"""
+        handler = self._handlers.get(capability)
+        if handler is None:
+            raise InfFsUnsupportedOperationError('后端不支持该能力', path=path)
+        return cast(TCapability, handler(self, path))
+
+
+class Acquired[*TCapabilities](tuple[*TCapabilities]):
+    """``acquire[...]`` 的结果：能力元组 + 上下文管理器。
+
+    作为元组可直接解包/索引；作为上下文管理器时，退出即逆序关闭全部能力
+    （``Capability.close`` 幂等，无资源能力为 no-op）。
     """
 
     __slots__ = ()
 
-    def stat(self) -> FileInfo:
-        """返回打开对象当前的元数据快照。"""
-        raise NotImplementedError
+    def __new__(cls, values: tuple[*TCapabilities]) -> Self:
+        return super().__new__(cls, values)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        for capability in reversed(self):
+            cast(Capability, capability).close()
 
 
-@runtime_checkable
-class ReadableFileSystem(Protocol):
-    """只读后端能力；``path`` 一律为后端根内的绝对语言路径。"""
+class functional[**TFirst, **TSecond, TResult]:
+    """类型层面的“函数外形”。
 
-    def stat(self, path: StandardPath) -> FileInfo: ...
+    让 ``C[...](...)(...)`` 在类型检查器眼里成立：构造接收 ``TFirst``，
+    实例调用返回 ``TResult``。运行时永不实例化——真实行为由子类的
+    ``__class_getitem__`` 提供，两条路径必须保持语义一致。
 
-    def iterdir(self, path: StandardPath) -> Iterator[FileInfo]: ...
+    注意：基类本身不能定义 ``__class_getitem__``，否则 ``functional[...]``
+    作为基类表达式时会在运行时直接调用它而失败。
+    """
 
-    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle: ...
+    __slots__ = ()
+
+    def __init__(self, *args: TFirst.args, **kwargs: TFirst.kwargs) -> None:
+        raise NotImplementedError(f'{type(self).__qualname__}(...) 只能在类型上下文中使用')
+
+    def __call__(self, *args: TSecond.args, **kwargs: TSecond.kwargs) -> TResult:
+        raise NotImplementedError(f'{type(self).__qualname__}[...](...) 只能在类型上下文中使用')
 
 
-@runtime_checkable
-class WritableFileSystem(ReadableFileSystem, Protocol):
-    """读写后端能力"""
+class acquire[*Meta](functional[[FileSystem], [StandardPath], Acquired[*Meta]]):
+    """``acquire[Cap1, Cap2](fs)(path)`` 的柯里化 DSL；结果为可解包的 ``Acquired``。"""
 
-    def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None: ...
+    __slots__ = ()
 
-    def unlink(self, path: StandardPath, *, missing_ok: bool = False) -> None: ...
+    def __class_getitem__(cls, item: Any) -> Callable[[FileSystem], Callable[[StandardPath], Acquired[*Meta]]]:
+        metas = cast(tuple[type[Capability], ...], item if isinstance(item, tuple) else (item,))
+        if not metas:
+            raise TypeError('acquire[...] 至少需要一个能力类型，例如 acquire[Capability1, Capability2]')
 
-    def rmdir(self, path: StandardPath) -> None: ...
+        def _acquire(fs: FileSystem) -> Callable[[StandardPath], Acquired[*Meta]]:
+            def __acquire(path: StandardPath) -> Acquired[*Meta]:
+                values = cast(tuple[*Meta], tuple(fs.acquire_capability(path, meta) for meta in metas))
+                return Acquired(values)
+
+            return __acquire
+
+        return _acquire

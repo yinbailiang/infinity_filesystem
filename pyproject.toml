@@ -20,17 +20,15 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = []
 
 [project.optional-dependencies]
-# 只读 FUSE 挂载；仅显式安装时引入，核心包保持零依赖
-fuse = ['mfusepy>=3.2,<4; sys_platform != "win32"']
+
 
 [dependency-groups]
 # 测试组
@@ -44,7 +42,6 @@ dev = [
     "pyright",
     "pre-commit>=4.0",
     "infinity-agent-kit>=1.1.0",
-    "mfusepy>=3.2,<4",
     { include-group = "test" },
 ]
 
@@ -64,7 +61,7 @@ infinity_filesystem = ["py.typed"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py312"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = [
@@ -88,7 +85,7 @@ line-ending = "lf"
 
 [tool.pyright]
 typeCheckingMode = "strict"
-pythonVersion = "3.12"
+pythonVersion = "3.14"
 reportMissingTypeStubs = false
 reportMissingImports = "error"
 stubPath = "typings"

@@ -1,278 +1,238 @@
-"""HostDirectory 宿主后端测试。"""
+"""HostDirectory 后端：能力行为、错误映射与根内收容。"""
 
 from __future__ import annotations
 
-import io
+import os
 from pathlib import Path
 
 import pytest
 
-from infinity_filesystem.errors import (
+from infinity_filesystem import (
     InfFsAlreadyExistsError,
     InfFsDirectoryNotEmptyError,
     InfFsInvalidPathError,
     InfFsIsADirectoryError,
-    InfFsNotADirectoryError,
     InfFsNotFoundError,
     InfFsPathEscapeError,
+    InfFsPermissionError,
     InfFsUnsupportedOperationError,
+    StandardPath,
 )
-from infinity_filesystem.filesystem import (
+from infinity_filesystem.filesystem import Unsupported, acquire, read_all, walk
+from infinity_filesystem.filesystem.backend import HostDirectory
+from infinity_filesystem.filesystem.capabilities import (
+    AclReadCapability,
+    AclWriteCapability,
+    Cursor,
     FileKind,
-    HostDirectory,
-    MountTable,
-    OpenMode,
-    ReadableFileSystem,
-    WritableFileSystem,
-    read_bytes,
-    write_bytes,
+    PosixModeReadCapability,
+    PosixModeWriteCapability,
+    ReadableDirectoryCapability,
+    ReadableFileCapability,
+    SeekableFileCapability,
+    StatCapability,
+    SyncCapability,
+    TruncateFileCapability,
+    WritableDirectoryCapability,
+    WritableFileCapability,
 )
-from infinity_filesystem.path import StandardPath
+
+ROOT = StandardPath('/')
+FILE = StandardPath('/a.infd')
 
 
-def _make_symlink(target: Path, link: Path) -> None:
-    try:
-        link.symlink_to(target)
-    except OSError:  # pragma: no cover - 平台权限差异
-        pytest.skip('当前环境不支持创建 symlink')
+def make_fs(tmp_path: Path) -> HostDirectory:
+    return HostDirectory(tmp_path)
 
 
-def _host(root: Path) -> HostDirectory:
-    return HostDirectory(StandardPath.from_native(root))
+def create_file(fs: HostDirectory, path: StandardPath = FILE, data: bytes = b'hello') -> None:
+    fs.acquire_capability(ROOT, WritableDirectoryCapability).create(path.name, data)
 
 
-def test_constructor_rejects_missing_root(tmp_path: Path) -> None:
-    with pytest.raises(InfFsNotFoundError):
-        _host(tmp_path / 'missing')
+def read_file(fs: HostDirectory, path: StandardPath = FILE) -> bytes:
+    return read_all(fs.acquire_capability(path, ReadableFileCapability), Cursor())
 
 
-def test_constructor_rejects_file_root(tmp_path: Path) -> None:
-    file = tmp_path / 'file.bin'
-    file.write_bytes(b'x')
-    with pytest.raises(InfFsNotADirectoryError):
-        _host(file)
-
-
-def test_constructor_accepts_standard_path(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    write_bytes(fs, StandardPath('/a.bin'), b'data')
-    assert (tmp_path / 'a.bin').read_bytes() == b'data'
-    assert read_bytes(fs, StandardPath('/a.bin')) == b'data'
-
-
-def test_satisfies_protocols(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    assert isinstance(fs, ReadableFileSystem)
-    assert isinstance(fs, WritableFileSystem)
-
-
-def test_write_read_and_stat(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    write_bytes(fs, StandardPath('/a.bin'), b'data')
-    assert read_bytes(fs, StandardPath('/a.bin')) == b'data'
-    assert (tmp_path / 'a.bin').read_bytes() == b'data'
-    info = fs.stat(StandardPath('/a.bin'))
-    assert info.name == 'a.bin'
+def test_create_write_read_roundtrip(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    assert read_file(fs) == b'hello'
+    writable = fs.acquire_capability(FILE, WritableFileCapability)
+    assert writable.write(Cursor(owner=writable.owner, position=1), b'EY') == 2
+    assert read_file(fs) == b'hEYlo'
+    info = fs.acquire_capability(FILE, StatCapability).stat()
     assert info.kind is FileKind.FILE
-    assert info.size == 4
+    assert info.size == 5
+    assert info.mtime_ns is not None
 
 
-def test_iterdir_sorted_and_resolves_links(tmp_path: Path) -> None:
-    (tmp_path / 'b.bin').write_bytes(b'b')
-    (tmp_path / 'a.bin').write_bytes(b'a')
-    (tmp_path / 'dir').mkdir()
-    _make_symlink(tmp_path / 'a.bin', tmp_path / 'link')
-    infos = list(_host(tmp_path).iterdir(StandardPath('/')))
-    assert [info.name for info in infos] == ['a.bin', 'b.bin', 'dir', 'link']
-    by_name = {info.name: info for info in infos}
-    assert by_name['dir'].kind is FileKind.DIRECTORY
-    assert by_name['link'].kind is FileKind.FILE
-    assert by_name['link'].size == 1
+def test_append_and_truncate(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    writable = fs.acquire_capability(FILE, WritableFileCapability)
+    assert writable.append(Cursor(owner=writable.owner), b'!') == 1
+    assert read_file(fs) == b'hello!'
+    truncate = fs.acquire_capability(FILE, TruncateFileCapability)
+    truncate.truncate(2)
+    assert read_file(fs) == b'he'
 
 
-def test_symlink_to_directory_appears_as_directory(tmp_path: Path) -> None:
-    (tmp_path / 'dir').mkdir()
-    (tmp_path / 'dir' / 'x.bin').write_bytes(b'x')
-    _make_symlink(tmp_path / 'dir', tmp_path / 'linkdir')
-    fs = _host(tmp_path)
-    by_name = {info.name: info for info in fs.iterdir(StandardPath('/'))}
-    assert by_name['linkdir'].kind is FileKind.DIRECTORY
-    assert read_bytes(fs, StandardPath('/linkdir/x.bin')) == b'x'
+def test_seek_capability_positions_cursor(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    seekable = fs.acquire_capability(FILE, SeekableFileCapability)
+    cursor = Cursor(owner=seekable.owner)
+    assert seekable.seek(cursor, -2, os.SEEK_END) == 3
+    assert cursor.position == 3
 
 
-def test_broken_and_escaping_links_are_hidden(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
-    outside = tmp_path_factory.mktemp('outside-hidden')
-    (outside / 'secret.bin').write_bytes(b'secret')
-    _make_symlink(outside / 'secret.bin', tmp_path / 'escape')
-    _make_symlink(tmp_path / 'missing.bin', tmp_path / 'broken')
-    (tmp_path / 'real.bin').write_bytes(b'real')
-    fs = _host(tmp_path)
-    assert [info.name for info in fs.iterdir(StandardPath('/'))] == ['real.bin']
-    with pytest.raises(InfFsNotFoundError):
-        fs.stat(StandardPath('/broken'))
-    with pytest.raises(InfFsPathEscapeError):
-        fs.stat(StandardPath('/escape'))
+def test_iterdir_and_walk(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    fs.acquire_capability(ROOT, WritableDirectoryCapability).mkdir('sub')
+    entries = list(fs.acquire_capability(ROOT, ReadableDirectoryCapability).entries())
+    assert [entry.name for entry in entries] == ['a.infd', 'sub']
+    assert [entry.kind for entry in entries] == [FileKind.FILE, FileKind.DIRECTORY]
+    seen = {(str(path), entry.name) for path, entry in walk(fs, ROOT)}
+    assert seen == {('/', 'a.infd'), ('/', 'sub')}
 
 
-def test_mkdir_and_rmdir(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    fs.mkdir(StandardPath('/a/b'), parents=True)
-    assert (tmp_path / 'a' / 'b').is_dir()
-    with pytest.raises(InfFsDirectoryNotEmptyError):
-        fs.rmdir(StandardPath('/a'))
-    fs.rmdir(StandardPath('/a/b'))
-    fs.rmdir(StandardPath('/a'))
-    with pytest.raises(InfFsNotFoundError):
-        fs.rmdir(StandardPath('/a'))
+@pytest.mark.skipif(os.name == 'nt', reason='Windows 不允许替换仍被打开的旧文件')
+def test_rename_and_replace_keep_old_handles(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    old_handle = fs.acquire_capability(FILE, ReadableFileCapability)
+    root = fs.acquire_capability(ROOT, WritableDirectoryCapability)
+    root.rename('a.infd', 'b.infd')
+    assert read_file(fs, StandardPath('/b.infd')) == b'hello'
+    root.replace('b.infd', b'new!')
+    assert read_file(fs, StandardPath('/b.infd')) == b'new!'
+    assert read_all(old_handle, Cursor()) == b'hello'
 
 
-def test_root_rmdir_is_rejected(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX mode 语义')
+def test_posix_mode_read_write_roundtrip(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    reader = fs.acquire_capability(FILE, PosixModeReadCapability)
+    assert reader.read_mode() == (tmp_path / 'a.infd').stat().st_mode & 0o7777
+    fs.acquire_capability(FILE, PosixModeWriteCapability).chmod(0o640)
+    assert (tmp_path / 'a.infd').stat().st_mode & 0o777 == 0o640
+    assert reader.read_mode() == 0o640
+
+
+def test_acl_capabilities_are_unsupported(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    assert isinstance(fs.probe_capability(FILE, AclReadCapability), Unsupported)
+    assert isinstance(fs.probe_capability(FILE, AclWriteCapability), Unsupported)
     with pytest.raises(InfFsUnsupportedOperationError):
-        _host(tmp_path).rmdir(StandardPath('/'))
+        fs.acquire_capability(FILE, AclReadCapability)
 
 
-def test_unlink_and_missing_ok(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    write_bytes(fs, StandardPath('/a.bin'), b'1')
-    fs.unlink(StandardPath('/a.bin'))
-    fs.unlink(StandardPath('/a.bin'), missing_ok=True)
-    with pytest.raises(InfFsNotFoundError):
-        fs.unlink(StandardPath('/a.bin'))
+@pytest.mark.skipif(os.name == 'nt' or os.geteuid() == 0, reason='POSIX 权限语义（root 不受限制）')
+def test_write_capabilities_rejected_without_permission(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    os.chmod(tmp_path / 'a.infd', 0o400)
+    with pytest.raises(InfFsPermissionError):
+        fs.acquire_capability(FILE, WritableFileCapability)
+    os.chmod(tmp_path, 0o500)
+    with pytest.raises(InfFsPermissionError):
+        fs.acquire_capability(ROOT, WritableDirectoryCapability)
+
+
+def test_acquire_is_context_manager(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    with acquire[ReadableFileCapability, StatCapability](fs)(FILE) as (readable, stat):
+        assert read_all(readable, Cursor()) == b'hello'
+        assert stat.stat().size == 5
+    with pytest.raises(ValueError):
+        read_all(readable, Cursor())
+
+
+def test_capability_is_context_manager(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    with fs.acquire_capability(FILE, ReadableFileCapability) as readable:
+        assert read_all(readable, Cursor()) == b'hello'
+    readable.close()  # 幂等
+    with pytest.raises(ValueError):
+        read_all(readable, Cursor())
+
+
+def test_sync_is_fd_bound(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    sync = fs.acquire_capability(FILE, SyncCapability)
+    fs.acquire_capability(ROOT, WritableDirectoryCapability).rename('a.infd', 'b.infd')
+    sync.sync()  # 仍指向旧 inode，不因路径改名而失效
+    fs.acquire_capability(StandardPath('/b.infd'), SyncCapability).sync()
+
+
+@pytest.mark.skipif(os.name == 'nt' or os.geteuid() == 0, reason='POSIX 权限语义（root 不受限制）')
+def test_sync_supports_write_only_file(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    os.chmod(tmp_path / 'a.infd', 0o200)
+    fs.acquire_capability(FILE, SyncCapability).sync()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows 不支持目录 fsync')
+def test_sync_directory_persists_entries(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    fs.acquire_capability(ROOT, SyncCapability).sync()
 
 
 def test_error_mapping(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    fs.mkdir(StandardPath('/dir'))
-    write_bytes(fs, StandardPath('/dir/x'), b'x')
+    fs = make_fs(tmp_path)
     with pytest.raises(InfFsNotFoundError):
-        read_bytes(fs, StandardPath('/missing'))
-    with pytest.raises(InfFsIsADirectoryError):
-        read_bytes(fs, StandardPath('/dir'))
+        fs.acquire_capability(FILE, ReadableFileCapability)
+    create_file(fs)
+    root = fs.acquire_capability(ROOT, WritableDirectoryCapability)
     with pytest.raises(InfFsAlreadyExistsError):
-        fs.mkdir(StandardPath('/dir'))
+        root.create('a.infd', b'')
+    root.mkdir('sub')
+    with pytest.raises(InfFsAlreadyExistsError):
+        root.mkdir('sub')
     with pytest.raises(InfFsIsADirectoryError):
-        fs.unlink(StandardPath('/dir'))
-    with pytest.raises(InfFsNotADirectoryError):
-        fs.rmdir(StandardPath('/dir/x'))
+        fs.acquire_capability(StandardPath('/sub'), ReadableFileCapability)
+    sub = fs.acquire_capability(StandardPath('/sub'), WritableDirectoryCapability)
+    sub.create('x.infd', b'')
+    with pytest.raises(InfFsDirectoryNotEmptyError):
+        root.rmdir('sub')
+    with pytest.raises(InfFsIsADirectoryError):
+        root.unlink('sub')
 
 
-def test_parent_traversal_is_rejected(tmp_path: Path) -> None:
+def test_path_containment(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
     with pytest.raises(InfFsInvalidPathError):
-        read_bytes(_host(tmp_path), StandardPath('/../outside'))
+        fs.acquire_capability(StandardPath('/../etc/passwd'), StatCapability)
+    with pytest.raises(InfFsInvalidPathError):
+        fs.acquire_capability(StandardPath('a'), StatCapability)
 
 
-def test_symlink_outside_root_is_rejected(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
-    outside = tmp_path_factory.mktemp('outside')
-    secret = outside / 'secret.bin'
-    secret.write_bytes(b'secret')
-    _make_symlink(secret, tmp_path / 'link')
-    fs = _host(tmp_path)
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX 符号链接语义')
+def test_symlink_escape_rejected(tmp_path: Path) -> None:
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'secret.infd').write_bytes(b'x')
+    root = tmp_path / 'root'
+    root.mkdir()
+    (root / 'link').symlink_to(outside, target_is_directory=True)
+    fs = HostDirectory(root)
     with pytest.raises(InfFsPathEscapeError):
-        read_bytes(fs, StandardPath('/link'))
-    with pytest.raises(InfFsPathEscapeError):
-        write_bytes(fs, StandardPath('/link'), b'x')
-    with pytest.raises(InfFsPathEscapeError):
-        fs.stat(StandardPath('/link'))
+        fs.acquire_capability(StandardPath('/link/secret.infd'), ReadableFileCapability)
 
 
-def test_symlinked_parent_escape_is_rejected(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
-    outside = tmp_path_factory.mktemp('outside-dir')
-    (outside / 'secret.bin').write_bytes(b'secret')
-    _make_symlink(outside, tmp_path / 'linkdir')
-    fs = _host(tmp_path)
-    with pytest.raises(InfFsPathEscapeError):
-        read_bytes(fs, StandardPath('/linkdir/secret.bin'))
-    with pytest.raises(InfFsPathEscapeError):
-        write_bytes(fs, StandardPath('/linkdir/new.bin'), b'x')
-
-
-def test_symlink_inside_root_is_followed(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    write_bytes(fs, StandardPath('/target.bin'), b'data')
-    _make_symlink(tmp_path / 'target.bin', tmp_path / 'link')
-    assert fs.stat(StandardPath('/link')).kind is FileKind.FILE
-    assert read_bytes(fs, StandardPath('/link')) == b'data'
-    fs.unlink(StandardPath('/link'))
-    assert (tmp_path / 'target.bin').exists()
-    assert not (tmp_path / 'link').exists()
-
-
-def test_native_path_is_contained(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
-    fs = _host(tmp_path)
-    assert fs.native_path(StandardPath('/a.bin')) == tmp_path.resolve() / 'a.bin'
-    outside = tmp_path_factory.mktemp('outside-native')
-    _make_symlink(outside / 'x.bin', tmp_path / 'link')
-    with pytest.raises(InfFsPathEscapeError):
-        fs.native_path(StandardPath('/link'))
-
-
-def test_mount_integration(tmp_path: Path) -> None:
-    vfs = MountTable()
-    vfs.mount(StandardPath('/host'), _host(tmp_path))
-    write_bytes(vfs, StandardPath('/host/x.bin'), b'vfs')
-    assert (tmp_path / 'x.bin').read_bytes() == b'vfs'
-    assert read_bytes(vfs, StandardPath('/host/x.bin')) == b'vfs'
-    with pytest.raises(InfFsNotFoundError) as excinfo:
-        read_bytes(vfs, StandardPath('/host/missing'))
-    assert excinfo.value.path == StandardPath('/host/missing')
-
-
-def test_file_info_carries_mtime(tmp_path: Path) -> None:
-    (tmp_path / 'x.bin').write_bytes(b'x')
-    fs = _host(tmp_path)
-    info = fs.stat(StandardPath('/x.bin'))
-    assert info.mtime_ns is not None
-    child = next(iter(fs.iterdir(StandardPath('/'))))
-    assert child.mtime_ns is not None
-
-
-def test_open_handle_is_raw_io_and_fstat(tmp_path: Path) -> None:
-    write_bytes(_host(tmp_path), StandardPath('/a.bin'), b'hello')
-    fs = _host(tmp_path)
-    with fs.open(StandardPath('/a.bin')) as handle:
-        assert isinstance(handle, io.RawIOBase)
-        assert handle.fileno() >= 0
-        assert handle.read(2) == b'he'
-        info = handle.stat()
-        assert info.kind is FileKind.FILE
-        assert info.size == 5
-        assert info.mtime_ns is not None
-
-
-def test_open_write_only_rejects_read(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    with fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE | OpenMode.CREATE) as handle:
-        assert handle.writable()
-        assert not handle.readable()
-        handle.write(b'abc')
-        with pytest.raises(io.UnsupportedOperation):
-            handle.read(1)
-    assert (tmp_path / 'a.bin').read_bytes() == b'abc'
-
-
-def test_open_append_and_truncate(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    write_bytes(fs, StandardPath('/a.bin'), b'abc')
-    with fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE | OpenMode.APPEND) as handle:
-        handle.write(b'de')
-    with fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE_TRUNCATE) as handle:
-        handle.write(b'x')
-        handle.truncate(1)
-    assert (tmp_path / 'a.bin').read_bytes() == b'x'
-
-
-def test_open_exclusive_rejects_existing(tmp_path: Path) -> None:
-    fs = _host(tmp_path)
-    write_bytes(fs, StandardPath('/a.bin'), b'abc')
-    with pytest.raises(InfFsAlreadyExistsError):
-        fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE | OpenMode.CREATE | OpenMode.EXCLUSIVE)
-
-
-def test_open_symlink_escape_is_rejected(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
-    outside = tmp_path_factory.mktemp('outside-open')
-    _make_symlink(outside / 'secret.bin', tmp_path / 'link')
-    fs = _host(tmp_path)
-    with pytest.raises(InfFsPathEscapeError):
-        fs.open(StandardPath('/link'))
-    with pytest.raises(InfFsPathEscapeError):
-        fs.open(StandardPath('/link'), mode=OpenMode.WRITE | OpenMode.CREATE)
+def test_cursor_owner_mismatch_rejected(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    create_file(fs, StandardPath('/b.infd'), b'world')
+    first = fs.acquire_capability(FILE, ReadableFileCapability)
+    second = fs.acquire_capability(StandardPath('/b.infd'), ReadableFileCapability)
+    with pytest.raises(ValueError):
+        first.readinto(Cursor(owner=second.owner), bytearray(1))

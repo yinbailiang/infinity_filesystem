@@ -1,251 +1,224 @@
-"""挂载表：把多个后端组合进同一个虚拟命名空间。"""
+"""挂载表：把多个后端拼进同一命名空间；挂载本身是一种能力。
+
+- 路由：按路径分量做最长前缀匹配，命中后剥离挂载点，后端只看到自己的根内路径；
+- 虚拟目录：``/``、挂载点及其祖先由挂载表合成（``stat`` 为目录，``entries``
+  列出子挂载点；已挂载目录会把子挂载点合并进枚举）；
+- 只读挂载：写类能力（文件写/截断/目录写/挂载写）在获取时抛 ``InfFsReadOnlyError``；
+- 挂载与卸载只能通过 ``WritableMountCapability`` 完成，挂载表不提供公开的
+  ``mount()`` 方法——持有能力才持有权限。
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
-from typing import TypeVar, cast
+from collections.abc import Iterator
+from typing import cast
 
 from ...errors import (
-    InfFsError,
     InfFsInvalidPathError,
     InfFsMountConflictError,
     InfFsMountNotFoundError,
-    InfFsNotFoundError,
     InfFsReadOnlyError,
     InfFsUnsupportedOperationError,
 )
 from ...path import StandardPath
 from ..capabilities import (
-    Capability,
-    CapabilityAwareMixin,
-    CaseSensitivity,
-    CaseSensitivityCapability,
-    Support,
-    WritableCapability,
-    is_write_capability,
-    probe_capability,
-)
-from ..protocol import (
-    FileHandle,
+    DirectoryEntry,
     FileInfo,
     FileKind,
-    OpenMode,
-    ReadableFileSystem,
-    WritableFileSystem,
-    is_case_sensitive,
-    validate_open_mode,
+    MountEntry,
+    ReadableDirectoryCapability,
+    ReadableMountCapability,
+    StatCapability,
+    WritableMountCapability,
+    is_write_capability,
+)
+from ..protocol import (
+    Absent,
+    Capability,
+    FileSystem,
+    FileSystemMixin,
+    Known,
+    ProbeResult,
+    Unsupported,
+    capability,
 )
 
-__all__ = ['Mount', 'MountTable']
+__all__ = ['MountTable']
 
-T = TypeVar('T')
+ROOT = StandardPath('/')
 
-
-@dataclass(frozen=True, slots=True)
-class Mount:
-    """一个挂载点及其后端。"""
-
-    point: StandardPath
-    filesystem: ReadableFileSystem
-    readonly: bool = False
+_MOUNT_CAPABILITIES: frozenset[type[Capability]] = frozenset({ReadableMountCapability, WritableMountCapability})
 
 
-def _normalize(path: StandardPath) -> StandardPath:
-    """挂载表入口规范化：折叠 ``.`` / ``..`` 并在根处截断。
-
-    后端协议只接受已规范化的路径（不得包含 ``..``），故入口必须先归一化。
-    """
-    if not path.is_absolute():
-        raise InfFsInvalidPathError('路径必须是绝对路径', path=path)
-    if '\x00' in str(path):
-        raise InfFsInvalidPathError('路径不得包含 NUL', path=path)
-    stack: list[str] = []
-    for part in path.parts[1:]:
-        if part == '..':
-            if stack:
-                stack.pop()
-            continue
-        stack.append(part)
-    return StandardPath('/' + '/'.join(stack)) if stack else StandardPath('/')
+def _validate_name(name: str, path: StandardPath) -> None:
+    if not name or '/' in name or name in {'.', '..'}:
+        raise InfFsInvalidPathError('条目名必须是单个路径分量', path=path)
 
 
-class MountTable(CapabilityAwareMixin):
-    """虚拟命名空间挂载表；自身实现读写文件系统协议。"""
+class MountTable(FileSystemMixin):
+    """命名空间挂载表；自身实现 ``FileSystem`` 协议，可被再次挂载。"""
+
+    __slots__ = ('_mounts',)
+
+    _mounts: dict[StandardPath, tuple[FileSystem, bool]]
 
     def __init__(self) -> None:
-        self._mounts: dict[tuple[str, ...], Mount] = {}
+        self._mounts = {}
 
-    # ---- 挂载管理 ----
+    # ---- 路由与虚拟目录 ----
 
-    def mount(self, point: StandardPath, fs: ReadableFileSystem, *, readonly: bool = False) -> None:
-        """在 ``point`` 挂载后端；挂载点必须为绝对路径。"""
-        normalized = _normalize(point)
-        key = normalized.parts
-        if key in self._mounts:
-            raise InfFsMountConflictError('挂载点已存在', path=normalized)
-        if self._contains(fs):
-            raise InfFsMountConflictError('挂载会形成环', path=normalized)
-        self._mounts[key] = Mount(point=normalized, filesystem=fs, readonly=readonly)
+    def _route(self, path: StandardPath) -> tuple[FileSystem, StandardPath, bool] | None:
+        best: StandardPath | None = None
+        for mounted in self._mounts:
+            if (path == mounted or path.is_relative_to(mounted)) and (
+                best is None or len(mounted.parts) > len(best.parts)
+            ):
+                best = mounted
+        if best is None:
+            return None
+        backend, readonly = self._mounts[best]
+        relative = path.relative_to(best)
+        local = ROOT if str(relative) == '.' else StandardPath(f'/{relative}')
+        return backend, local, readonly
 
-    def unmount(self, point: StandardPath) -> None:
-        """移除挂载点；不存在时抛 :class:`InfFsMountNotFoundError`。"""
-        normalized = _normalize(point)
-        if self._mounts.pop(normalized.parts, None) is None:
-            raise InfFsMountNotFoundError('挂载点不存在', path=normalized)
-
-    def mounts(self) -> tuple[Mount, ...]:
-        """按挂载点排序返回当前挂载快照。"""
-        return tuple(sorted(self._mounts.values(), key=lambda mount: str(mount.point)))
-
-    @property
-    def case_sensitive(self) -> bool:
-        """命名空间大小写语义：任一已挂载后端不区分时为 ``False``（保守）。"""
-        return all(is_case_sensitive(mount.filesystem) for mount in self._mounts.values())
-
-    def _contains(self, fs: object) -> bool:
-        if fs is self:
+    def _is_virtual(self, path: StandardPath) -> bool:
+        if path == ROOT:
             return True
-        if isinstance(fs, MountTable):
-            return any(self._contains(mount.filesystem) for mount in fs._mounts.values())
-        return False
+        return any(mounted != path and mounted.is_relative_to(path) for mounted in self._mounts)
 
-    # ---- 路由与骨架 ----
+    def _virtual_children(self, path: StandardPath) -> set[str]:
+        names: set[str] = set()
+        for mounted in self._mounts:
+            if mounted != path and mounted.is_relative_to(path):
+                first = str(mounted.relative_to(path)).split('/', 1)[0]
+                names.add(first)
+        return names
 
-    def _route(self, parts: tuple[str, ...]) -> tuple[Mount, StandardPath] | None:
-        for index in range(len(parts), 0, -1):
-            mount = self._mounts.get(parts[:index])
-            if mount is None:
-                continue
-            remainder = parts[index:]
-            local = StandardPath('/' + '/'.join(remainder)) if remainder else StandardPath('/')
-            return mount, local
-        return None
+    def _require_directoryish(self, path: StandardPath) -> None:
+        if self._route(path) is None and not self._is_virtual(path):
+            raise InfFsMountNotFoundError('没有挂载覆盖目标路径', path=path)
 
-    def _skeleton(self) -> set[tuple[str, ...]]:
-        directories: set[tuple[str, ...]] = {('/',)}
-        for key in self._mounts:
-            for index in range(1, len(key) + 1):
-                directories.add(key[:index])
-        return directories
+    # ---- 协议实现（路由 + 合成） ----
 
-    def _child_directories(self, parts: tuple[str, ...]) -> list[str]:
-        depth = len(parts) + 1
-        return sorted({key[-1] for key in self._skeleton() if len(key) == depth and key[: len(parts)] == parts})
-
-    def _require_writable(self, path: StandardPath) -> tuple[WritableFileSystem, StandardPath]:
-        routed = self._route(path.parts)
+    def acquire_capability[TCapability: Capability](
+        self, path: StandardPath, capability: type[TCapability]
+    ) -> TCapability:
+        if capability in _MOUNT_CAPABILITIES:
+            if capability is WritableMountCapability:
+                routed = self._route(path)
+                if routed is not None and routed[2]:
+                    raise InfFsReadOnlyError('只读挂载下不可变更挂载', path=path)
+            return super().acquire_capability(path, capability)
+        routed = self._route(path)
         if routed is None:
-            raise InfFsMountNotFoundError('路径未挂载', path=path)
-        mount, local = routed
-        if mount.readonly:
-            raise InfFsReadOnlyError('挂载点是只读的', path=path)
-        fs = mount.filesystem
-        if not isinstance(fs, WritableFileSystem):
-            raise InfFsUnsupportedOperationError('后端不支持写操作', path=path)
-        return fs, local
+            if not self._is_virtual(path):
+                raise InfFsMountNotFoundError('没有挂载覆盖目标路径', path=path)
+            return cast(TCapability, self._acquire_virtual(path, capability))
+        backend, local, readonly = routed
+        if readonly and is_write_capability(capability):
+            raise InfFsReadOnlyError('只读挂载拒绝写能力', path=path)
+        if capability is ReadableDirectoryCapability:
+            return cast(TCapability, self._acquire_merged_entries(backend, local, path))
+        return backend.acquire_capability(local, capability)
 
-    def _reject_mount_point(self, path: StandardPath) -> None:
-        if path.parts in self._mounts:
-            raise InfFsMountConflictError('挂载点只能通过 unmount 移除', path=path)
-
-    def _call(self, path: StandardPath, operation: Callable[[], T]) -> T:
-        try:
-            return operation()
-        except InfFsError as exc:
-            if exc.path == path:
-                raise
-            raise exc.with_path(path) from exc
-
-    # ---- 协议实现 ----
-
-    def stat(self, path: StandardPath) -> FileInfo:
-        normalized = _normalize(path)
-        routed = self._route(normalized.parts)
-        if routed is not None:
-            mount, local = routed
-            info = self._call(normalized, lambda: mount.filesystem.stat(local))
-            if local.parts == ('/',):
-                return FileInfo(name=normalized.name, kind=info.kind, size=info.size, mtime_ns=info.mtime_ns)
-            return info
-        if normalized.parts in self._skeleton():
-            name = normalized.parts[-1] if len(normalized.parts) > 1 else ''
-            return FileInfo(name=name, kind=FileKind.DIRECTORY, size=None)
-        raise InfFsNotFoundError('路径不存在', path=normalized)
-
-    def iterdir(self, path: StandardPath) -> Iterator[FileInfo]:
-        normalized = _normalize(path)
-        entries: dict[str, FileInfo] = {}
-        routed = self._route(normalized.parts)
-        if routed is not None:
-            mount, local = routed
+    def probe_capability[TCapability: Capability](
+        self, path: StandardPath, capability: type[TCapability]
+    ) -> ProbeResult[TCapability]:
+        if capability in _MOUNT_CAPABILITIES:
+            if capability is WritableMountCapability:
+                routed = self._route(path)
+                if routed is not None and routed[2]:
+                    return Unsupported()
+            return super().probe_capability(path, capability)
+        routed = self._route(path)
+        if routed is None:
+            if not self._is_virtual(path):
+                return Absent()
             try:
-                for info in mount.filesystem.iterdir(local):
-                    entries[info.name] = info
-            except InfFsError as exc:
-                if exc.path == normalized:
-                    raise
-                raise exc.with_path(normalized) from exc
-        elif normalized.parts not in self._skeleton():
-            raise InfFsNotFoundError('路径不存在', path=normalized)
-        for name in self._child_directories(normalized.parts):
-            entries[name] = FileInfo(name=name, kind=FileKind.DIRECTORY, size=None)
-        for name in sorted(entries):
-            yield entries[name]
+                return Known(capability=cast(TCapability, self._acquire_virtual(path, capability)))
+            except InfFsUnsupportedOperationError:
+                return Unsupported()
+        backend, local, readonly = routed
+        if readonly and is_write_capability(capability):
+            return Unsupported()
+        if capability is ReadableDirectoryCapability:
+            return Known(capability=cast(TCapability, self._acquire_merged_entries(backend, local, path)))
+        return backend.probe_capability(local, capability)
 
-    def probe[TCap: Capability](self, path: StandardPath, capability: type[TCap]) -> TCap:
-        if capability is CaseSensitivityCapability:
-            values = [
-                probe_capability(mount.filesystem, mount.point, CaseSensitivityCapability).value
-                for mount in self._mounts.values()
-            ]
-            if any(value is CaseSensitivity.INSENSITIVE for value in values):
-                value = CaseSensitivity.INSENSITIVE
-            elif values and all(value is CaseSensitivity.SENSITIVE for value in values):
-                value = CaseSensitivity.SENSITIVE
-            else:
-                value = CaseSensitivity.UNKNOWN
-            return cast(TCap, CaseSensitivityCapability(value))
-        normalized = _normalize(path)
-        routed = self._route(normalized.parts)
-        if routed is None:
-            return capability.unsupported()
-        mount, local = routed
-        if mount.readonly and is_write_capability(capability):
-            return capability.unsupported()
-        if capability is WritableCapability:
-            if not isinstance(mount.filesystem, WritableFileSystem):
-                return capability.unsupported()
-            return cast(TCap, WritableCapability(Support.YES))
-        return probe_capability(mount.filesystem, local, capability)
+    # ---- 虚拟节点 ----
 
-    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
-        validate_open_mode(mode)
-        normalized = _normalize(path)
-        routed = self._route(normalized.parts)
-        if routed is None:
-            raise InfFsMountNotFoundError('路径未挂载', path=normalized)
-        mount, local = routed
-        if mode & OpenMode.WRITE:
-            if mount.readonly:
-                raise InfFsReadOnlyError('挂载点是只读的', path=normalized)
-            if not isinstance(mount.filesystem, WritableFileSystem):
-                raise InfFsUnsupportedOperationError('后端不支持写操作', path=normalized)
-        return self._call(normalized, lambda: mount.filesystem.open(local, mode=mode))
+    def _synthetic_stat(self, path: StandardPath) -> StatCapability:
+        info = FileInfo(name=path.name, kind=FileKind.DIRECTORY)
 
-    def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
-        normalized = _normalize(path)
-        fs, local = self._require_writable(normalized)
-        self._call(normalized, lambda: fs.mkdir(local, parents=parents, exist_ok=exist_ok))
+        def stat() -> FileInfo:
+            return info
 
-    def unlink(self, path: StandardPath, *, missing_ok: bool = False) -> None:
-        normalized = _normalize(path)
-        self._reject_mount_point(normalized)
-        fs, local = self._require_writable(normalized)
-        self._call(normalized, lambda: fs.unlink(local, missing_ok=missing_ok))
+        return StatCapability(stat=stat)
 
-    def rmdir(self, path: StandardPath) -> None:
-        normalized = _normalize(path)
-        self._reject_mount_point(normalized)
-        fs, local = self._require_writable(normalized)
-        self._call(normalized, lambda: fs.rmdir(local))
+    def _synthetic_entries(self, path: StandardPath) -> ReadableDirectoryCapability:
+        def entries() -> Iterator[DirectoryEntry]:
+            return iter(
+                [DirectoryEntry(name=name, kind=FileKind.DIRECTORY) for name in sorted(self._virtual_children(path))]
+            )
+
+        return ReadableDirectoryCapability(entries=entries)
+
+    def _acquire_virtual(self, path: StandardPath, capability: type[Capability]) -> Capability:
+        if capability is StatCapability:
+            return self._synthetic_stat(path)
+        if capability is ReadableDirectoryCapability:
+            return self._synthetic_entries(path)
+        raise InfFsUnsupportedOperationError('虚拟目录不支持该能力', path=path)
+
+    def _acquire_merged_entries(
+        self, backend: FileSystem, local: StandardPath, path: StandardPath
+    ) -> ReadableDirectoryCapability:
+        base = backend.acquire_capability(local, ReadableDirectoryCapability)
+        virtual = self._virtual_children(path)
+
+        def entries() -> Iterator[DirectoryEntry]:
+            merged: dict[str, DirectoryEntry] = {}
+            for entry in base.entries():
+                merged[entry.name] = entry
+            for name in virtual:
+                merged.setdefault(name, DirectoryEntry(name=name, kind=FileKind.DIRECTORY))
+            return iter([merged[name] for name in sorted(merged)])
+
+        return ReadableDirectoryCapability(names=base.names, entries=entries)
+
+    # ---- 挂载能力 ----
+
+    @capability
+    def _readable_mount(self, path: StandardPath) -> ReadableMountCapability:
+        self._require_directoryish(path)
+
+        def mounts() -> Iterator[MountEntry]:
+            points = sorted(
+                (mounted for mounted in self._mounts if mounted != path and mounted.is_relative_to(path)),
+                key=str,
+            )
+            return iter([MountEntry(path=point, readonly=self._mounts[point][1]) for point in points])
+
+        return ReadableMountCapability(mounts=mounts)
+
+    @capability
+    def _writable_mount(self, path: StandardPath) -> WritableMountCapability:
+        self._require_directoryish(path)
+
+        def mount(name: str, filesystem: FileSystem, readonly: bool) -> None:
+            _validate_name(name, path)
+            point = path / name
+            if filesystem is self:
+                raise InfFsMountConflictError('禁止把挂载表挂载到自身', path=point)
+            if point in self._mounts:
+                raise InfFsMountConflictError('挂载点已被占用', path=point)
+            self._mounts[point] = (filesystem, readonly)
+
+        def unmount(name: str) -> None:
+            _validate_name(name, path)
+            point = path / name
+            if point not in self._mounts:
+                raise InfFsMountNotFoundError('该路径不是挂载点', path=point)
+            del self._mounts[point]
+
+        return WritableMountCapability(mount=mount, unmount=unmount)

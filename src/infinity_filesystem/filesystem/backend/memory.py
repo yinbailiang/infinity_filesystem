@@ -1,15 +1,15 @@
-"""纯内存文件系统后端。"""
+"""纯内存后端：``dict`` 目录树，mtime 使用逻辑时钟。"""
 
 from __future__ import annotations
 
 import io
-from collections.abc import Buffer, Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Buffer, Callable, Iterator
+from dataclasses import dataclass
 
 from ...errors import (
     InfFsAlreadyExistsError,
     InfFsDirectoryNotEmptyError,
-    InfFsIOError,
+    InfFsInvalidPathError,
     InfFsIsADirectoryError,
     InfFsNotADirectoryError,
     InfFsNotFoundError,
@@ -17,189 +17,157 @@ from ...errors import (
 )
 from ...path import StandardPath
 from ..capabilities import (
-    AppendCapability,
-    AtomicityCapability,
-    CapabilityAwareMixin,
-    CaseSensitivity,
-    CaseSensitivityCapability,
+    POSIX_NAMES,
     ClockKind,
-    MtimeCapability,
-    RandomWriteCapability,
-    Support,
-    SymlinkCapability,
-    WritableCapability,
-    XattrCapability,
-    capability,
+    Cursor,
+    DirectoryEntry,
+    FileInfo,
+    FileKind,
+    MtimeInfo,
+    ReadableDirectoryCapability,
+    ReadableFileCapability,
+    SeekableFileCapability,
+    StatCapability,
+    SyncCapability,
+    TruncateFileCapability,
+    WritableDirectoryCapability,
+    WritableFileCapability,
 )
-from ..protocol import FileHandle, FileInfo, FileKind, OpenMode, validate_open_mode
-from ..protocol import split_backend_path as _split
+from ..protocol import FileSystemMixin, capability
 
 __all__ = ['MemoryFileSystem']
 
 
-class _Node:
-    """节点基类；``mtime_ns`` 由内存时钟维护。"""
-
-    __slots__ = ()
-
+@dataclass
+class _File:
+    data: bytearray
     mtime_ns: int
 
 
-@dataclass(slots=True)
-class _File(_Node):
-    data: bytearray
-    mtime_ns: int = 0
+@dataclass
+class _Directory:
+    children: dict[str, _File | _Directory]
+    mtime_ns: int
+    detached: bool = False
 
 
-@dataclass(slots=True)
-class _Directory(_Node):
-    children: dict[str, _Node] = field(default_factory=dict[str, _Node])
-    mtime_ns: int = 0
+type _Node = _File | _Directory
 
 
-class _MemoryHandle(FileHandle):
-    """内存文件句柄：位置独立，多个句柄共享同一可变节点。"""
+def _kind_of(node: _Node) -> FileKind:
+    return FileKind.DIRECTORY if isinstance(node, _Directory) else FileKind.FILE
 
-    __slots__ = ('_append', '_name', '_node', '_pos', '_readable', '_touch', '_writable')
 
-    def __init__(self, node: _File, name: str, *, mode: OpenMode, touch: Callable[[_File], None]) -> None:
-        super().__init__()
-        self._node = node
-        self._name = name
-        self._touch = touch
-        self._readable = bool(mode & OpenMode.READ)
-        self._writable = bool(mode & OpenMode.WRITE)
-        self._append = bool(mode & OpenMode.APPEND)
-        self._pos = len(node.data) if self._append else 0
+def _check_owner(node: _File, cursor: Cursor) -> None:
+    if cursor.owner is not None and cursor.owner is not node:
+        raise ValueError('Cursor 不属于该能力对象')
 
-    def _ensure_open(self) -> None:
-        if self.closed:
-            raise ValueError('I/O operation on closed file')
 
-    def readable(self) -> bool:
-        return self._readable
+def _ensure_live(node: _Directory, path: StandardPath) -> None:
+    if node.detached:
+        raise InfFsNotFoundError('目录已被删除', path=path)
 
-    def writable(self) -> bool:
-        return self._writable
 
-    def seekable(self) -> bool:
-        return True
-
-    def read(self, size: int = -1) -> bytes:
-        self._ensure_open()
-        if not self._readable:
-            raise io.UnsupportedOperation('not readable')
-        data = self._node.data
-        end = len(data) if size < 0 else min(len(data), self._pos + size)
-        chunk = bytes(data[self._pos : end])
-        self._pos = end
-        return chunk
-
-    def readinto(self, buffer: Buffer) -> int:
-        self._ensure_open()
-        if not self._readable:
-            raise io.UnsupportedOperation('not readable')
+def _reader(node: _File) -> Callable[[Cursor, Buffer], int]:
+    def readinto(cursor: Cursor, buffer: Buffer) -> int:
+        _check_owner(node, cursor)
         view = memoryview(buffer).cast('B')
-        data = self._node.data
-        if self._pos >= len(data):
+        count = min(len(view), len(node.data) - cursor.position)
+        if count <= 0:
             return 0
-        count = min(len(view), len(data) - self._pos)
-        view[:count] = data[self._pos : self._pos + count]
-        self._pos += count
+        view[:count] = node.data[cursor.position : cursor.position + count]
+        cursor.position += count
         return count
 
-    def write(self, data: Buffer) -> int:
-        self._ensure_open()
-        if not self._writable:
-            raise io.UnsupportedOperation('not writable')
-        chunk = memoryview(data).cast('B')
-        if self._append:
-            self._pos = len(self._node.data)
-        end = self._pos + len(chunk)
-        if end > len(self._node.data):
-            self._node.data.extend(b'\x00' * (end - len(self._node.data)))
-        self._node.data[self._pos : end] = chunk
-        self._pos = end
-        self._touch(self._node)
-        return len(chunk)
+    return readinto
 
-    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        self._ensure_open()
+
+def _writer(node: _File, tick: Callable[[], int]) -> Callable[[Cursor, Buffer], int]:
+    def write(cursor: Cursor, data: Buffer) -> int:
+        _check_owner(node, cursor)
+        view = memoryview(data).cast('B')
+        end = cursor.position + len(view)
+        if end > len(node.data):
+            node.data.extend(b'\x00' * (end - len(node.data)))
+        node.data[cursor.position : end] = view
+        cursor.position = end
+        node.mtime_ns = tick()
+        return len(view)
+
+    return write
+
+
+def _appender(node: _File, tick: Callable[[], int]) -> Callable[[Cursor, Buffer], int]:
+    def append(cursor: Cursor, data: Buffer) -> int:
+        _check_owner(node, cursor)
+        view = memoryview(data).cast('B')
+        node.data.extend(view)
+        cursor.position = len(node.data)
+        node.mtime_ns = tick()
+        return len(view)
+
+    return append
+
+
+def _seeker(node: _File) -> Callable[[Cursor, int, int], int]:
+    def seek(cursor: Cursor, offset: int, whence: int) -> int:
+        _check_owner(node, cursor)
         if whence == io.SEEK_SET:
             position = offset
         elif whence == io.SEEK_CUR:
-            position = self._pos + offset
+            position = cursor.position + offset
         elif whence == io.SEEK_END:
-            position = len(self._node.data) + offset
+            position = len(node.data) + offset
         else:
-            raise ValueError(f'无效的 whence：{whence}')
+            raise ValueError(f'非法的 whence：{whence}')
         if position < 0:
-            raise ValueError('seek 位置不能为负')
-        self._pos = position
+            raise ValueError('负的定位偏移')
+        cursor.position = position
         return position
 
-    def tell(self) -> int:
-        self._ensure_open()
-        return self._pos
-
-    def truncate(self, size: int | None = None) -> int:
-        self._ensure_open()
-        if not self._writable:
-            raise io.UnsupportedOperation('not writable')
-        target = self._pos if size is None else size
-        if target < 0:
-            raise ValueError('truncate 大小不能为负')
-        data = self._node.data
-        if target < len(data):
-            del data[target:]
-        elif target > len(data):
-            data.extend(b'\x00' * (target - len(data)))
-        self._touch(self._node)
-        return target
-
-    def flush(self) -> None:
-        self._ensure_open()
-
-    def stat(self) -> FileInfo:
-        self._ensure_open()
-        return FileInfo(name=self._name, kind=FileKind.FILE, size=len(self._node.data), mtime_ns=self._node.mtime_ns)
+    return seek
 
 
-class MemoryFileSystem(CapabilityAwareMixin):
-    """纯内存、零宿主依赖的读写后端；不保证线程安全。
+def _entries_of(node: _Directory, path: StandardPath) -> Callable[[], Iterator[DirectoryEntry]]:
+    def entries() -> Iterator[DirectoryEntry]:
+        _ensure_live(node, path)
+        snapshot = tuple(
+            DirectoryEntry(name=name, kind=_kind_of(child)) for name, child in sorted(node.children.items())
+        )
+        return iter(snapshot)
 
-    ``mtime_ns`` 由实例内单调时钟生成：每次写入 / 创建 / 删除都会更新
-    目标节点与父目录，可用于缓存失效与变更检测。
+    return entries
+
+
+class MemoryFileSystem(FileSystemMixin):
+    """纯内存文件系统；不保证线程安全。
+
+    提供的能力：stat / readable-file / writable-file / seekable-file /
+    truncate-file / readable-directory / writable-directory 句柄。mtime 为逻辑时钟
+    （per-path 语义见 ``StatCapability.mtime``，当前值见 ``FileInfo.mtime_ns``）；
+    条目名按 POSIX 语义；排他创建原子。
     """
 
-    case_sensitive = True
+    __slots__ = ('_clock', '_root')
 
-    def __init__(self, files: Mapping[StandardPath, bytes] | None = None) -> None:
+    _clock: int
+    _root: _Directory
+
+    def __init__(self) -> None:
         self._clock = 0
-        self._root = _Directory(mtime_ns=self._tick())
-        for path, data in (files or {}).items():
-            parts = _split(path)
-            if not parts:
-                raise InfFsIsADirectoryError('根目录不能作为文件预置', path=path)
-            parent = self._ensure_directories(parts[:-1], path)
-            name = parts[-1]
-            if isinstance(parent.children.get(name), _Directory):
-                raise InfFsIsADirectoryError('目标路径是目录', path=path)
-            parent.children[name] = _File(bytearray(data), mtime_ns=self._tick())
-            self._touch(parent)
-
-    # ---- 内部结构 ----
+        self._root = _Directory(children={}, mtime_ns=0)
 
     def _tick(self) -> int:
         self._clock += 1
         return self._clock
 
-    def _touch(self, node: _Node) -> None:
-        node.mtime_ns = self._tick()
-
-    def _walk(self, parts: tuple[str, ...], path: StandardPath) -> _Node:
+    def _resolve(self, path: StandardPath) -> _Node:
+        if not path.is_absolute():
+            raise InfFsInvalidPathError('内存后端只接受绝对路径', path=path)
+        if '..' in path.parts:
+            raise InfFsInvalidPathError('后端不接受 .. 分量', path=path)
         node: _Node = self._root
-        for part in parts:
+        for part in path.parts[1:]:
             if not isinstance(node, _Directory):
                 raise InfFsNotADirectoryError('路径分量不是目录', path=path)
             child = node.children.get(part)
@@ -208,159 +176,152 @@ class MemoryFileSystem(CapabilityAwareMixin):
             node = child
         return node
 
-    def _walk_directory(self, parts: tuple[str, ...], path: StandardPath) -> _Directory:
-        node = self._walk(parts, path)
+    def _require_directory(self, path: StandardPath) -> _Directory:
+        node = self._resolve(path)
         if not isinstance(node, _Directory):
-            raise InfFsNotADirectoryError('路径不是目录', path=path)
+            raise InfFsUnsupportedOperationError('文件不提供目录能力', path=path)
         return node
 
-    def _ensure_directories(self, parts: tuple[str, ...], path: StandardPath) -> _Directory:
-        node = self._root
-        for part in parts:
-            child = node.children.get(part)
-            if child is None:
-                child = _Directory(mtime_ns=self._tick())
-                node.children[part] = child
-                self._touch(node)
-            elif not isinstance(child, _Directory):
-                raise InfFsNotADirectoryError('路径分量不是目录', path=path)
-            node = child
-        return node
-
-    # ---- 协议实现 ----
-
-    def stat(self, path: StandardPath) -> FileInfo:
-        parts = _split(path)
-        node = self._walk(parts, path)
-        name = parts[-1] if parts else ''
+    def _require_file(self, path: StandardPath) -> _File:
+        node = self._resolve(path)
         if isinstance(node, _Directory):
-            return FileInfo(name=name, kind=FileKind.DIRECTORY, size=None, mtime_ns=node.mtime_ns)
-        if not isinstance(node, _File):
-            raise InfFsIOError('未知节点类型', path=path)
-        return FileInfo(name=name, kind=FileKind.FILE, size=len(node.data), mtime_ns=node.mtime_ns)
+            raise InfFsUnsupportedOperationError('目录不提供文件内容能力', path=path)
+        return node
 
-    def iterdir(self, path: StandardPath) -> Iterator[FileInfo]:
-        parts = _split(path)
-        node = self._walk(parts, path)
-        if not isinstance(node, _Directory):
-            raise InfFsNotADirectoryError('目标不是目录', path=path)
-        for name in sorted(node.children):
-            child = node.children[name]
-            if isinstance(child, _Directory):
-                yield FileInfo(name=name, kind=FileKind.DIRECTORY, size=None, mtime_ns=child.mtime_ns)
-            elif isinstance(child, _File):
-                yield FileInfo(name=name, kind=FileKind.FILE, size=len(child.data), mtime_ns=child.mtime_ns)
+    def _child_path(self, directory: StandardPath, name: str) -> StandardPath:
+        """按 POSIX 名称语义校验条目名，并组合子路径。"""
+        try:
+            POSIX_NAMES.validate(name)
+        except InfFsInvalidPathError as exc:
+            raise exc.with_path(directory / name) from None
+        return directory / name
+
+    @capability
+    def _stat(self, path: StandardPath) -> StatCapability:
+        node = self._resolve(path)
+        name = path.name
+
+        def stat() -> FileInfo:
+            size = len(node.data) if isinstance(node, _File) else None
+            return FileInfo(name=name, kind=_kind_of(node), size=size, mtime_ns=node.mtime_ns)
+
+        return StatCapability(mtime=MtimeInfo(clock=ClockKind.LOGICAL), stat=stat)
+
+    @capability
+    def _readable_file(self, path: StandardPath) -> ReadableFileCapability:
+        node = self._require_file(path)
+        return ReadableFileCapability(owner=node, readinto=_reader(node))
+
+    @capability
+    def _writable_file(self, path: StandardPath) -> WritableFileCapability:
+        node = self._require_file(path)
+        return WritableFileCapability(owner=node, write=_writer(node, self._tick), append=_appender(node, self._tick))
+
+    @capability
+    def _seekable_file(self, path: StandardPath) -> SeekableFileCapability:
+        node = self._require_file(path)
+
+        def tell(cursor: Cursor) -> int:
+            _check_owner(node, cursor)
+            return cursor.position
+
+        return SeekableFileCapability(owner=node, seek=_seeker(node), tell=tell)
+
+    @capability
+    def _truncate_file(self, path: StandardPath) -> TruncateFileCapability:
+        node = self._require_file(path)
+
+        def truncate(size: int) -> None:
+            if size < 0:
+                raise ValueError('截断大小不能为负')
+            if size < len(node.data):
+                del node.data[size:]
             else:
-                raise InfFsIOError('未知节点类型', path=path / name)
+                node.data.extend(b'\x00' * (size - len(node.data)))
+            node.mtime_ns = self._tick()
 
-    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
-        validate_open_mode(mode)
-        parts = _split(path)
-        if not parts:
-            raise InfFsIsADirectoryError('根目录不可打开', path=path)
-        parent = self._walk_directory(parts[:-1], path)
-        name = parts[-1]
-        existing = parent.children.get(name)
-        if isinstance(existing, _Directory):
-            raise InfFsIsADirectoryError('目标是目录', path=path)
-        if existing is None:
-            if not (mode & OpenMode.WRITE and mode & OpenMode.CREATE):
-                raise InfFsNotFoundError('路径不存在', path=path)
-            node = _File(bytearray(), mtime_ns=self._tick())
-            parent.children[name] = node
-            self._touch(parent)
-        else:
-            if not isinstance(existing, _File):
-                raise InfFsIOError('未知节点类型', path=path)
-            node = existing
-            if mode & OpenMode.EXCLUSIVE:
-                raise InfFsAlreadyExistsError('目标已存在', path=path)
-            if mode & OpenMode.TRUNCATE:
-                node.data.clear()
-                self._touch(node)
-                self._touch(parent)
-        return _MemoryHandle(node, name, mode=mode, touch=self._touch)
+        return TruncateFileCapability(truncate=truncate)
 
     @capability
-    def _case_sensitivity(self, path: StandardPath) -> CaseSensitivityCapability:
-        value = CaseSensitivity.SENSITIVE if self.case_sensitive else CaseSensitivity.INSENSITIVE
-        return CaseSensitivityCapability(value)
+    def _readable_directory(self, path: StandardPath) -> ReadableDirectoryCapability:
+        node = self._require_directory(path)
+        return ReadableDirectoryCapability(names=POSIX_NAMES, entries=_entries_of(node, path))
 
     @capability
-    def _writable(self, path: StandardPath) -> WritableCapability:
-        return WritableCapability(Support.YES)
+    def _writable_directory(self, path: StandardPath) -> WritableDirectoryCapability:
+        node = self._require_directory(path)
+
+        def create(name: str, data: bytes) -> None:
+            _ensure_live(node, path)
+            target = self._child_path(path, name)
+            if name in node.children:
+                raise InfFsAlreadyExistsError('目标路径已存在', path=target)
+            node.children[name] = _File(data=bytearray(data), mtime_ns=self._tick())
+            node.mtime_ns = self._tick()
+
+        def replace(name: str, data: bytes) -> None:
+            _ensure_live(node, path)
+            target = self._child_path(path, name)
+            if isinstance(node.children.get(name), _Directory):
+                raise InfFsIsADirectoryError('目标路径是目录', path=target)
+            node.children[name] = _File(data=bytearray(data), mtime_ns=self._tick())
+            node.mtime_ns = self._tick()
+
+        def unlink(name: str) -> None:
+            _ensure_live(node, path)
+            target = self._child_path(path, name)
+            child = node.children.get(name)
+            if child is None:
+                raise InfFsNotFoundError('目标路径不存在', path=target)
+            if isinstance(child, _Directory):
+                raise InfFsIsADirectoryError('目标路径是目录', path=target)
+            del node.children[name]
+            node.mtime_ns = self._tick()
+
+        def mkdir(name: str) -> None:
+            _ensure_live(node, path)
+            target = self._child_path(path, name)
+            if name in node.children:
+                raise InfFsAlreadyExistsError('目标路径已存在', path=target)
+            node.children[name] = _Directory(children={}, mtime_ns=self._tick())
+            node.mtime_ns = self._tick()
+
+        def rmdir(name: str) -> None:
+            _ensure_live(node, path)
+            target = self._child_path(path, name)
+            child = node.children.get(name)
+            if child is None:
+                raise InfFsNotFoundError('目标路径不存在', path=target)
+            if not isinstance(child, _Directory):
+                raise InfFsNotADirectoryError('目标不是目录', path=target)
+            if child.children:
+                raise InfFsDirectoryNotEmptyError('目录非空', path=target)
+            child.detached = True
+            del node.children[name]
+            node.mtime_ns = self._tick()
+
+        def rename(old: str, new: str) -> None:
+            _ensure_live(node, path)
+            old_target = self._child_path(path, old)
+            self._child_path(path, new)
+            if old not in node.children:
+                raise InfFsNotFoundError('目标路径不存在', path=old_target)
+            node.children[new] = node.children.pop(old)
+            node.mtime_ns = self._tick()
+
+        return WritableDirectoryCapability(
+            names=POSIX_NAMES,
+            create_exclusive=True,
+            create=create,
+            replace=replace,
+            unlink=unlink,
+            mkdir=mkdir,
+            rmdir=rmdir,
+            rename=rename,
+        )
 
     @capability
-    def _random_write(self, path: StandardPath) -> RandomWriteCapability:
-        return RandomWriteCapability(Support.YES)
-
-    @capability
-    def _append(self, path: StandardPath) -> AppendCapability:
-        return AppendCapability(Support.YES)
-
-    @capability
-    def _atomicity(self, path: StandardPath) -> AtomicityCapability:
-        return AtomicityCapability(Support.NO, Support.NO, Support.YES)
-
-    @capability
-    def _symlink(self, path: StandardPath) -> SymlinkCapability:
-        return SymlinkCapability(Support.NO)
-
-    @capability
-    def _xattr(self, path: StandardPath) -> XattrCapability:
-        return XattrCapability(Support.NO)
-
-    @capability
-    def _mtime(self, path: StandardPath) -> MtimeCapability:
-        return MtimeCapability(Support.YES, ClockKind.LOGICAL, settable=Support.NO)
-
-    def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
-        parts = _split(path)
-        if not parts:
-            if exist_ok:
-                return
-            raise InfFsAlreadyExistsError('根目录已存在', path=path)
-        if parents:
-            parent = self._ensure_directories(parts[:-1], path)
-        else:
-            parent = self._walk_directory(parts[:-1], path)
-        name = parts[-1]
-        existing = parent.children.get(name)
-        if existing is not None:
-            if isinstance(existing, _Directory) and exist_ok:
-                return
-            raise InfFsAlreadyExistsError('目标已存在', path=path)
-        parent.children[name] = _Directory(mtime_ns=self._tick())
-        self._touch(parent)
-
-    def unlink(self, path: StandardPath, *, missing_ok: bool = False) -> None:
-        parts = _split(path)
-        if not parts:
-            raise InfFsIsADirectoryError('目标是目录', path=path)
-        parent = self._walk_directory(parts[:-1], path)
-        name = parts[-1]
-        existing = parent.children.get(name)
-        if existing is None:
-            if missing_ok:
-                return
-            raise InfFsNotFoundError('路径不存在', path=path)
-        if isinstance(existing, _Directory):
-            raise InfFsIsADirectoryError('目标是目录', path=path)
-        del parent.children[name]
-        self._touch(parent)
-
-    def rmdir(self, path: StandardPath) -> None:
-        parts = _split(path)
-        if not parts:
-            raise InfFsUnsupportedOperationError('根目录不可删除', path=path)
-        parent = self._walk_directory(parts[:-1], path)
-        name = parts[-1]
-        existing = parent.children.get(name)
-        if existing is None:
-            raise InfFsNotFoundError('路径不存在', path=path)
-        if not isinstance(existing, _Directory):
-            raise InfFsNotADirectoryError('目标不是目录', path=path)
-        if existing.children:
-            raise InfFsDirectoryNotEmptyError('目录非空', path=path)
-        del parent.children[name]
-        self._touch(parent)
+    def _sync(self, path: StandardPath) -> SyncCapability:
+        self._resolve(path)
+        # 内存写入即时一致，无持久层可刷。
+        return SyncCapability(sync=lambda: None)

@@ -1,7 +1,16 @@
-"""InfinitySystem 的路径与虚拟文件系统原语。"""
+"""InfinitySystem：路径与虚拟文件系统原语。
+
+命名空间约定：一个包就是一个命名空间，包内直接模块的名字扁平导出；
+子包只作为命名空间暴露，不再向父层展开。
+
+- 本层：``environment`` / ``errors`` / ``path`` 的名字
+- 子包：``filesystem``（协议、能力、后端与 IO 适配）
+"""
 
 from __future__ import annotations
 
+from . import filesystem
+from .environment import host_case_sensitive, host_names, is_windows
 from .errors import (
     InfFsAlreadyExistsError,
     InfFsDirectoryNotEmptyError,
@@ -18,69 +27,10 @@ from .errors import (
     InfFsReadOnlyError,
     InfFsUnsupportedOperationError,
 )
-from .filesystem import (
-    Access,
-    AccessPolicy,
-    AppendCapability,
-    AtomicityCapability,
-    Capability,
-    CapabilityAware,
-    CapabilityAwareMixin,
-    CaseSensitivity,
-    CaseSensitivityCapability,
-    ClockKind,
-    FileHandle,
-    FileInfo,
-    FileKind,
-    GlobPolicy,
-    GlobRule,
-    HostDirectory,
-    MemoryFileSystem,
-    Mount,
-    MountTable,
-    MtimeCapability,
-    OpenMode,
-    OverlayFileSystem,
-    OverlayStrategy,
-    PolicyFileSystem,
-    RandomWriteCapability,
-    ReadableFileSystem,
-    ReadOnlyPolicyFileSystem,
-    SqliteFileSystem,
-    Support,
-    SupportCapability,
-    SymlinkCapability,
-    WritableCapability,
-    WritableFileSystem,
-    XattrCapability,
-    capability,
-    is_write_capability,
-    probe_capability,
-    read_bytes,
-    supports_capability,
-    validate_open_mode,
-    write_bytes,
-)
 from .path import AnyPath, StandardPath, is_valid_posix_path, native_to_posix, posix_to_native
 
 __all__ = [
-    'Access',
-    'AccessPolicy',
     'AnyPath',
-    'AppendCapability',
-    'AtomicityCapability',
-    'Capability',
-    'CapabilityAware',
-    'CapabilityAwareMixin',
-    'CaseSensitivity',
-    'CaseSensitivityCapability',
-    'ClockKind',
-    'FileHandle',
-    'FileInfo',
-    'FileKind',
-    'GlobPolicy',
-    'GlobRule',
-    'HostDirectory',
     'InfFsAlreadyExistsError',
     'InfFsDirectoryNotEmptyError',
     'InfFsError',
@@ -95,33 +45,12 @@ __all__ = [
     'InfFsPermissionError',
     'InfFsReadOnlyError',
     'InfFsUnsupportedOperationError',
-    'MemoryFileSystem',
-    'Mount',
-    'MountTable',
-    'MtimeCapability',
-    'OpenMode',
-    'OverlayFileSystem',
-    'OverlayStrategy',
-    'PolicyFileSystem',
-    'RandomWriteCapability',
-    'ReadOnlyPolicyFileSystem',
-    'ReadableFileSystem',
-    'SqliteFileSystem',
     'StandardPath',
-    'Support',
-    'SupportCapability',
-    'SymlinkCapability',
-    'WritableCapability',
-    'WritableFileSystem',
-    'XattrCapability',
-    'capability',
+    'filesystem',
+    'host_case_sensitive',
+    'host_names',
     'is_valid_posix_path',
-    'is_write_capability',
+    'is_windows',
     'native_to_posix',
     'posix_to_native',
-    'probe_capability',
-    'read_bytes',
-    'supports_capability',
-    'validate_open_mode',
-    'write_bytes',
 ]
