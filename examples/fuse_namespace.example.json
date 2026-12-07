@@ -1,0 +1,17 @@
+{
+  "mounts": [
+    {
+      "point": "/pkg",
+      "type": "host",
+      "root": "."
+    },
+    {
+      "point": "/docs",
+      "type": "memory",
+      "files": {
+        "/hello.txt": "hello from infinity_filesystem\n",
+        "/sub/readme.md": "# virtual namespace\n"
+      }
+    }
+  ]
+}

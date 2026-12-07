@@ -14,7 +14,16 @@ from infinity_filesystem.errors import (
     InfFsReadOnlyError,
     InfFsUnsupportedOperationError,
 )
-from infinity_filesystem.filesystem import FileInfo, FileKind, MemoryFileSystem, MountTable
+from infinity_filesystem.filesystem import (
+    FileHandle,
+    FileInfo,
+    FileKind,
+    MemoryFileSystem,
+    MountTable,
+    OpenMode,
+    read_bytes,
+    write_bytes,
+)
 from infinity_filesystem.path import StandardPath
 
 
@@ -28,17 +37,17 @@ class _ReadOnlyBackend:
     def iterdir(self, path: StandardPath) -> Iterator[FileInfo]:
         return self._inner.iterdir(path)
 
-    def read_bytes(self, path: StandardPath) -> bytes:
-        return self._inner.read_bytes(path)
+    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
+        return self._inner.open(path, mode=mode)
 
 
 def test_mount_routes_and_strips_prefix() -> None:
     backend = MemoryFileSystem()
     vfs = MountTable()
     vfs.mount(StandardPath('/build'), backend)
-    vfs.write_bytes(StandardPath('/build/out.bin'), b'data')
-    assert backend.read_bytes(StandardPath('/out.bin')) == b'data'
-    assert vfs.read_bytes(StandardPath('/build/out.bin')) == b'data'
+    write_bytes(vfs, StandardPath('/build/out.bin'), b'data')
+    assert read_bytes(backend, StandardPath('/out.bin')) == b'data'
+    assert read_bytes(vfs, StandardPath('/build/out.bin')) == b'data'
 
 
 def test_longest_prefix_wins() -> None:
@@ -47,17 +56,17 @@ def test_longest_prefix_wins() -> None:
     vfs = MountTable()
     vfs.mount(StandardPath('/a'), outer)
     vfs.mount(StandardPath('/a/b'), inner)
-    vfs.write_bytes(StandardPath('/a/x'), b'outer')
-    vfs.write_bytes(StandardPath('/a/b/y'), b'inner')
-    assert outer.read_bytes(StandardPath('/x')) == b'outer'
-    assert inner.read_bytes(StandardPath('/y')) == b'inner'
+    write_bytes(vfs, StandardPath('/a/x'), b'outer')
+    write_bytes(vfs, StandardPath('/a/b/y'), b'inner')
+    assert read_bytes(outer, StandardPath('/x')) == b'outer'
+    assert read_bytes(inner, StandardPath('/y')) == b'inner'
 
 
 def test_paths_are_normalized_before_routing() -> None:
     vfs = MountTable()
     vfs.mount(StandardPath('/a'), MemoryFileSystem())
-    vfs.write_bytes(StandardPath('/a/../a/x'), b'1')
-    assert vfs.read_bytes(StandardPath('/a/x')) == b'1'
+    write_bytes(vfs, StandardPath('/a/../a/x'), b'1')
+    assert read_bytes(vfs, StandardPath('/a/x')) == b'1'
 
 
 def test_relative_paths_are_rejected() -> None:
@@ -93,7 +102,7 @@ def test_unmount_missing_mount_point() -> None:
 
 def test_unmounted_path_does_not_fall_back_to_host() -> None:
     with pytest.raises(InfFsMountNotFoundError):
-        MountTable().read_bytes(StandardPath('/etc/passwd'))
+        read_bytes(MountTable(), StandardPath('/etc/passwd'))
 
 
 def test_unknown_path_stat() -> None:
@@ -127,17 +136,17 @@ def test_io_on_skeleton_requires_mount() -> None:
     vfs = MountTable()
     vfs.mount(StandardPath('/src/vendor'), MemoryFileSystem())
     with pytest.raises(InfFsMountNotFoundError):
-        vfs.read_bytes(StandardPath('/src'))
+        read_bytes(vfs, StandardPath('/src'))
     with pytest.raises(InfFsMountNotFoundError):
-        vfs.write_bytes(StandardPath('/src/x'), b'x')
+        write_bytes(vfs, StandardPath('/src/x'), b'x')
 
 
 def test_readonly_mount_rejects_writes() -> None:
     vfs = MountTable()
     vfs.mount(StandardPath('/ro'), MemoryFileSystem({StandardPath('/x'): b'1'}), readonly=True)
-    assert vfs.read_bytes(StandardPath('/ro/x')) == b'1'
+    assert read_bytes(vfs, StandardPath('/ro/x')) == b'1'
     with pytest.raises(InfFsReadOnlyError):
-        vfs.write_bytes(StandardPath('/ro/y'), b'2')
+        write_bytes(vfs, StandardPath('/ro/y'), b'2')
     with pytest.raises(InfFsReadOnlyError):
         vfs.mkdir(StandardPath('/ro/d'))
     with pytest.raises(InfFsReadOnlyError):
@@ -149,9 +158,9 @@ def test_readonly_mount_rejects_writes() -> None:
 def test_readonly_backend_rejects_writes() -> None:
     vfs = MountTable()
     vfs.mount(StandardPath('/ro'), _ReadOnlyBackend({StandardPath('/x'): b'1'}))
-    assert vfs.read_bytes(StandardPath('/ro/x')) == b'1'
+    assert read_bytes(vfs, StandardPath('/ro/x')) == b'1'
     with pytest.raises(InfFsUnsupportedOperationError):
-        vfs.write_bytes(StandardPath('/ro/y'), b'2')
+        write_bytes(vfs, StandardPath('/ro/y'), b'2')
 
 
 def test_mount_point_cannot_be_removed() -> None:
@@ -167,7 +176,7 @@ def test_backend_error_path_is_rebased() -> None:
     vfs = MountTable()
     vfs.mount(StandardPath('/data'), MemoryFileSystem())
     with pytest.raises(InfFsNotFoundError) as excinfo:
-        vfs.read_bytes(StandardPath('/data/missing'))
+        read_bytes(vfs, StandardPath('/data/missing'))
     assert excinfo.value.path == StandardPath('/data/missing')
 
 
@@ -198,7 +207,7 @@ def test_mount_table_can_be_mounted() -> None:
     inner.mount(StandardPath('/data'), MemoryFileSystem({StandardPath('/x'): b'1'}))
     outer = MountTable()
     outer.mount(StandardPath('/mnt'), inner)
-    assert outer.read_bytes(StandardPath('/mnt/data/x')) == b'1'
+    assert read_bytes(outer, StandardPath('/mnt/data/x')) == b'1'
 
 
 def test_unmount_restores_unmounted_state() -> None:
@@ -206,7 +215,7 @@ def test_unmount_restores_unmounted_state() -> None:
     vfs.mount(StandardPath('/mnt'), MemoryFileSystem())
     vfs.unmount(StandardPath('/mnt'))
     with pytest.raises(InfFsMountNotFoundError):
-        vfs.read_bytes(StandardPath('/mnt/x'))
+        read_bytes(vfs, StandardPath('/mnt/x'))
 
 
 def test_case_sensitivity_follows_mounted_backends() -> None:
@@ -217,3 +226,38 @@ def test_case_sensitivity_follows_mounted_backends() -> None:
     assert vfs.case_sensitive
     vfs.mount(StandardPath('/a'), _Insensitive())
     assert not vfs.case_sensitive
+
+
+def test_open_routes_to_mounted_backend() -> None:
+    backend = MemoryFileSystem()
+    vfs = MountTable()
+    vfs.mount(StandardPath('/build'), backend)
+    with vfs.open(StandardPath('/build/out.bin'), mode=OpenMode.WRITE | OpenMode.CREATE) as handle:
+        handle.write(b'data')
+    assert read_bytes(backend, StandardPath('/out.bin')) == b'data'
+    with vfs.open(StandardPath('/build/out.bin')) as handle:
+        assert handle.read() == b'data'
+
+
+def test_open_rebases_backend_error_path() -> None:
+    vfs = MountTable()
+    vfs.mount(StandardPath('/data'), MemoryFileSystem())
+    with pytest.raises(InfFsNotFoundError) as excinfo:
+        vfs.open(StandardPath('/data/missing'))
+    assert excinfo.value.path == StandardPath('/data/missing')
+
+
+def test_readonly_mount_rejects_write_mode() -> None:
+    vfs = MountTable()
+    vfs.mount(StandardPath('/ro'), MemoryFileSystem({StandardPath('/x'): b'1'}), readonly=True)
+    with vfs.open(StandardPath('/ro/x')) as handle:
+        assert handle.read() == b'1'
+    with pytest.raises(InfFsReadOnlyError):
+        vfs.open(StandardPath('/ro/x'), mode=OpenMode.WRITE)
+
+
+def test_readonly_backend_rejects_write_mode() -> None:
+    vfs = MountTable()
+    vfs.mount(StandardPath('/ro'), _ReadOnlyBackend({StandardPath('/x'): b'1'}))
+    with pytest.raises(InfFsUnsupportedOperationError):
+        vfs.open(StandardPath('/ro/x'), mode=OpenMode.WRITE)

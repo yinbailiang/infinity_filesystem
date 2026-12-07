@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import errno
+import io
 import os
 import stat as stat_module
-from collections.abc import Callable, Iterator
+from collections.abc import Buffer, Callable, Iterator
 from pathlib import Path
 from typing import TypeVar
 
@@ -21,9 +22,8 @@ from ..errors import (
     InfFsPermissionError,
     InfFsUnsupportedOperationError,
 )
-from ..path import StandardPath, StrPath
-from ._backend_paths import split_backend_path
-from .protocol import FileInfo, FileKind
+from ..path import StandardPath
+from .protocol import FileHandle, FileInfo, FileKind, OpenMode, split_backend_path, validate_open_mode
 
 __all__ = ['HostDirectory']
 
@@ -47,12 +47,112 @@ def _map_os_error(exc: OSError, path: StandardPath | None) -> InfFsError:
     return InfFsIOError(message, path=path)
 
 
+def _host_open_flags(mode: OpenMode) -> int:
+    if mode & OpenMode.READ and mode & OpenMode.WRITE:
+        flags = os.O_RDWR
+    elif mode & OpenMode.WRITE:
+        flags = os.O_WRONLY
+    else:
+        flags = os.O_RDONLY
+    if mode & OpenMode.CREATE:
+        flags |= os.O_CREAT
+    if mode & OpenMode.EXCLUSIVE:
+        flags |= os.O_EXCL
+    if mode & OpenMode.TRUNCATE:
+        flags |= os.O_TRUNC
+    if mode & OpenMode.APPEND:
+        flags |= os.O_APPEND
+    return flags | getattr(os, 'O_BINARY', 0)
+
+
+class _HostHandle(FileHandle):
+    """宿主文件句柄；能力由打开模式决定，底层仍是标准二进制文件对象。"""
+
+    __slots__ = ('_file', '_mode', '_name')
+
+    def __init__(self, file: io.FileIO, name: str, mode: OpenMode) -> None:
+        super().__init__()
+        self._file = file
+        self._name = name
+        self._mode = mode
+
+    def _ensure_readable(self) -> None:
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if not self.readable():
+            raise io.UnsupportedOperation('not readable')
+
+    def _ensure_writable(self) -> None:
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if not self.writable():
+            raise io.UnsupportedOperation('not writable')
+
+    def readable(self) -> bool:
+        return bool(self._mode & OpenMode.READ)
+
+    def writable(self) -> bool:
+        return bool(self._mode & OpenMode.WRITE)
+
+    def seekable(self) -> bool:
+        return self._file.seekable()
+
+    def fileno(self) -> int:
+        return self._file.fileno()
+
+    def read(self, size: int = -1) -> bytes:
+        self._ensure_readable()
+        return self._file.read(size)
+
+    def readinto(self, buffer: Buffer) -> int:
+        self._ensure_readable()
+        return self._file.readinto(buffer) or 0
+
+    def write(self, data: Buffer) -> int:
+        self._ensure_writable()
+        return self._file.write(data)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        return self._file.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._file.tell()
+
+    def truncate(self, size: int | None = None) -> int:
+        self._ensure_writable()
+        return self._file.truncate(size)
+
+    def flush(self) -> None:
+        if not self.closed:
+            self._file.flush()
+
+    def stat(self) -> FileInfo:
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        result = os.fstat(self._file.fileno())
+        if stat_module.S_ISDIR(result.st_mode):
+            return FileInfo(name=self._name, kind=FileKind.DIRECTORY, size=None, mtime_ns=result.st_mtime_ns)
+        if stat_module.S_ISREG(result.st_mode):
+            return FileInfo(name=self._name, kind=FileKind.FILE, size=result.st_size, mtime_ns=result.st_mtime_ns)
+        return FileInfo(name=self._name, kind=FileKind.OTHER, size=None, mtime_ns=result.st_mtime_ns)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            super().close()
+        finally:
+            self._file.close()
+
+
 class HostDirectory:
     """宿主目录读写后端。
 
     符号链接由后端内部解析，对外只暴露普通文件/目录；解析结果必须仍在根目录内，
     悬空或越界的链接从视图中省略。**不是安全边界**，只防误操作与路径逃逸。
 
+    ``root`` 只接受 :class:`StandardPath`，原生路径需先
+    :meth:`StandardPath.from_native`。
     ``case_sensitive`` 隨宿主：Windows 上不区分大小写，其余平台按区分处理
     （不探测文件系统挂载参数；macOS 默认卷为不区分时的策略与 whiteout 需自行核实）。
     """
@@ -61,8 +161,8 @@ class HostDirectory:
 
     case_sensitive = os.name != 'nt'
 
-    def __init__(self, root: StrPath) -> None:
-        native = Path(root)
+    def __init__(self, root: StandardPath) -> None:
+        native = root.to_native()
         try:
             if not native.exists():
                 raise InfFsNotFoundError('宿主根目录不存在')
@@ -144,13 +244,17 @@ class HostDirectory:
         except OSError as exc:
             raise _map_os_error(exc, path) from exc
 
-    def read_bytes(self, path: StandardPath) -> bytes:
-        resolved = self._resolve(path, must_exist=True)
-        return self._call(path, resolved.read_bytes)
-
-    def write_bytes(self, path: StandardPath, data: bytes) -> None:
+    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
+        validate_open_mode(mode)
         resolved = self._resolve(path, must_exist=False)
-        self._call(path, lambda: resolved.write_bytes(data))
+        flags = _host_open_flags(mode)
+
+        def _open() -> io.FileIO:
+            fd = os.open(resolved, flags, 0o666)
+            return os.fdopen(fd, 'rb+', buffering=0)
+
+        file = self._call(path, _open)
+        return _HostHandle(file, path.name, mode)
 
     def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
         resolved = self._resolve(path, must_exist=False)

@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import pytest
 
-from infinity_filesystem.errors import InfFsInvalidPathError, InfFsPermissionError
+from infinity_filesystem.errors import (
+    InfFsInvalidPathError,
+    InfFsPermissionError,
+    InfFsUnsupportedOperationError,
+)
 from infinity_filesystem.filesystem import (
     Access,
     GlobPolicy,
     GlobRule,
     MemoryFileSystem,
     MountTable,
+    OpenMode,
     PolicyFileSystem,
     ReadableFileSystem,
     ReadOnlyPolicyFileSystem,
     WritableFileSystem,
+    read_bytes,
+    write_bytes,
 )
 from infinity_filesystem.path import StandardPath
 
@@ -114,9 +121,9 @@ def test_readonly_wrapper_filters_iterdir_and_denies_reads() -> None:
     assert not hasattr(fs, 'write_bytes')
     assert [info.name for info in fs.iterdir(StandardPath('/'))] == ['public']
     assert [info.name for info in fs.iterdir(StandardPath('/public'))] == ['a.bin']
-    assert fs.read_bytes(StandardPath('/public/a.bin')) == b'a'
+    assert read_bytes(fs, StandardPath('/public/a.bin')) == b'a'
     with pytest.raises(InfFsPermissionError):
-        fs.read_bytes(StandardPath('/secret/b.bin'))
+        read_bytes(fs, StandardPath('/secret/b.bin'))
     with pytest.raises(InfFsPermissionError):
         fs.stat(StandardPath('/secret'))
 
@@ -132,10 +139,10 @@ def test_writable_wrapper_checks_write_access() -> None:
     fs = PolicyFileSystem(inner, policy)
     assert isinstance(fs, WritableFileSystem)
     fs.mkdir(StandardPath('/build'), parents=True)
-    fs.write_bytes(StandardPath('/build/x.bin'), b'1')
-    assert inner.read_bytes(StandardPath('/build/x.bin')) == b'1'
+    write_bytes(fs, StandardPath('/build/x.bin'), b'1')
+    assert read_bytes(inner, StandardPath('/build/x.bin')) == b'1'
     with pytest.raises(InfFsPermissionError):
-        fs.write_bytes(StandardPath('/private/x.bin'), b'1')
+        write_bytes(fs, StandardPath('/private/x.bin'), b'1')
     with pytest.raises(InfFsPermissionError):
         fs.mkdir(StandardPath('/private'))
     with pytest.raises(InfFsPermissionError):
@@ -160,14 +167,14 @@ def test_mount_integration_rebases_permission_error() -> None:
     )
     vfs = MountTable()
     vfs.mount(StandardPath('/sandbox'), PolicyFileSystem(inner, policy))
-    assert vfs.read_bytes(StandardPath('/sandbox/build/y.bin')) == b'y'
-    vfs.write_bytes(StandardPath('/sandbox/build/z.bin'), b'z')
-    assert inner.read_bytes(StandardPath('/build/z.bin')) == b'z'
+    assert read_bytes(vfs, StandardPath('/sandbox/build/y.bin')) == b'y'
+    write_bytes(vfs, StandardPath('/sandbox/build/z.bin'), b'z')
+    assert read_bytes(inner, StandardPath('/build/z.bin')) == b'z'
     with pytest.raises(InfFsPermissionError) as excinfo:
-        vfs.read_bytes(StandardPath('/sandbox/secret/x.bin'))
+        read_bytes(vfs, StandardPath('/sandbox/secret/x.bin'))
     assert excinfo.value.path == StandardPath('/sandbox/secret/x.bin')
     with pytest.raises(InfFsPermissionError):
-        vfs.write_bytes(StandardPath('/sandbox/secret/new.bin'), b'x')
+        write_bytes(vfs, StandardPath('/sandbox/secret/new.bin'), b'x')
 
 
 class _CaseInsensitiveMemory(MemoryFileSystem):
@@ -198,7 +205,7 @@ def test_policy_wrapper_adapts_to_case_insensitive_backend() -> None:
     )
     fs = ReadOnlyPolicyFileSystem(inner, policy)
     with pytest.raises(InfFsPermissionError):
-        fs.read_bytes(StandardPath('/Secret/x'))
+        read_bytes(fs, StandardPath('/Secret/x'))
 
 
 def test_policy_wrapper_keeps_case_sensitivity_for_sensitive_backend() -> None:
@@ -210,4 +217,37 @@ def test_policy_wrapper_keeps_case_sensitivity_for_sensitive_backend() -> None:
         ]
     )
     fs = ReadOnlyPolicyFileSystem(inner, policy)
-    assert fs.read_bytes(StandardPath('/Secret/x')) == b'x'
+    assert read_bytes(fs, StandardPath('/Secret/x')) == b'x'
+
+
+def test_readonly_wrapper_rejects_write_mode() -> None:
+    inner = MemoryFileSystem({StandardPath('/a.bin'): b'a'})
+    fs = ReadOnlyPolicyFileSystem(inner, GlobPolicy([GlobRule('/**', Access.READ, allow=True)]))
+    with pytest.raises(InfFsUnsupportedOperationError):
+        fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE_TRUNCATE)
+
+
+def test_policy_open_checks_both_requested_capabilities() -> None:
+    inner = MemoryFileSystem(
+        {
+            StandardPath('/build/a.bin'): b'a',
+            StandardPath('/secret/b.bin'): b'b',
+            StandardPath('/other/c.bin'): b'c',
+        }
+    )
+    policy = GlobPolicy(
+        [
+            GlobRule('/secret/**', Access.READ, allow=False),
+            GlobRule('/**', Access.READ, allow=True),
+            GlobRule('/build/**', Access.WRITE, allow=True),
+        ]
+    )
+    fs = PolicyFileSystem(inner, policy)
+    with fs.open(StandardPath('/build/a.bin'), mode=OpenMode.READ) as handle:
+        assert handle.read() == b'a'
+    with pytest.raises(InfFsPermissionError):
+        fs.open(StandardPath('/secret/b.bin'))
+    with pytest.raises(InfFsPermissionError):
+        fs.open(StandardPath('/other/c.bin'), mode=OpenMode.WRITE)
+    with pytest.raises(InfFsPermissionError):
+        fs.open(StandardPath('/secret/b.bin'), mode=OpenMode.READ_WRITE)

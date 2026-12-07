@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
 import pytest
@@ -20,8 +21,11 @@ from infinity_filesystem.filesystem import (
     FileKind,
     HostDirectory,
     MountTable,
+    OpenMode,
     ReadableFileSystem,
     WritableFileSystem,
+    read_bytes,
+    write_bytes,
 )
 from infinity_filesystem.path import StandardPath
 
@@ -33,28 +37,39 @@ def _make_symlink(target: Path, link: Path) -> None:
         pytest.skip('当前环境不支持创建 symlink')
 
 
+def _host(root: Path) -> HostDirectory:
+    return HostDirectory(StandardPath.from_native(root))
+
+
 def test_constructor_rejects_missing_root(tmp_path: Path) -> None:
     with pytest.raises(InfFsNotFoundError):
-        HostDirectory(tmp_path / 'missing')
+        _host(tmp_path / 'missing')
 
 
 def test_constructor_rejects_file_root(tmp_path: Path) -> None:
     file = tmp_path / 'file.bin'
     file.write_bytes(b'x')
     with pytest.raises(InfFsNotADirectoryError):
-        HostDirectory(file)
+        _host(file)
+
+
+def test_constructor_accepts_standard_path(tmp_path: Path) -> None:
+    fs = _host(tmp_path)
+    write_bytes(fs, StandardPath('/a.bin'), b'data')
+    assert (tmp_path / 'a.bin').read_bytes() == b'data'
+    assert read_bytes(fs, StandardPath('/a.bin')) == b'data'
 
 
 def test_satisfies_protocols(tmp_path: Path) -> None:
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     assert isinstance(fs, ReadableFileSystem)
     assert isinstance(fs, WritableFileSystem)
 
 
 def test_write_read_and_stat(tmp_path: Path) -> None:
-    fs = HostDirectory(tmp_path)
-    fs.write_bytes(StandardPath('/a.bin'), b'data')
-    assert fs.read_bytes(StandardPath('/a.bin')) == b'data'
+    fs = _host(tmp_path)
+    write_bytes(fs, StandardPath('/a.bin'), b'data')
+    assert read_bytes(fs, StandardPath('/a.bin')) == b'data'
     assert (tmp_path / 'a.bin').read_bytes() == b'data'
     info = fs.stat(StandardPath('/a.bin'))
     assert info.name == 'a.bin'
@@ -67,7 +82,7 @@ def test_iterdir_sorted_and_resolves_links(tmp_path: Path) -> None:
     (tmp_path / 'a.bin').write_bytes(b'a')
     (tmp_path / 'dir').mkdir()
     _make_symlink(tmp_path / 'a.bin', tmp_path / 'link')
-    infos = list(HostDirectory(tmp_path).iterdir(StandardPath('/')))
+    infos = list(_host(tmp_path).iterdir(StandardPath('/')))
     assert [info.name for info in infos] == ['a.bin', 'b.bin', 'dir', 'link']
     by_name = {info.name: info for info in infos}
     assert by_name['dir'].kind is FileKind.DIRECTORY
@@ -79,10 +94,10 @@ def test_symlink_to_directory_appears_as_directory(tmp_path: Path) -> None:
     (tmp_path / 'dir').mkdir()
     (tmp_path / 'dir' / 'x.bin').write_bytes(b'x')
     _make_symlink(tmp_path / 'dir', tmp_path / 'linkdir')
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     by_name = {info.name: info for info in fs.iterdir(StandardPath('/'))}
     assert by_name['linkdir'].kind is FileKind.DIRECTORY
-    assert fs.read_bytes(StandardPath('/linkdir/x.bin')) == b'x'
+    assert read_bytes(fs, StandardPath('/linkdir/x.bin')) == b'x'
 
 
 def test_broken_and_escaping_links_are_hidden(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
@@ -91,7 +106,7 @@ def test_broken_and_escaping_links_are_hidden(tmp_path: Path, tmp_path_factory: 
     _make_symlink(outside / 'secret.bin', tmp_path / 'escape')
     _make_symlink(tmp_path / 'missing.bin', tmp_path / 'broken')
     (tmp_path / 'real.bin').write_bytes(b'real')
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     assert [info.name for info in fs.iterdir(StandardPath('/'))] == ['real.bin']
     with pytest.raises(InfFsNotFoundError):
         fs.stat(StandardPath('/broken'))
@@ -100,7 +115,7 @@ def test_broken_and_escaping_links_are_hidden(tmp_path: Path, tmp_path_factory: 
 
 
 def test_mkdir_and_rmdir(tmp_path: Path) -> None:
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     fs.mkdir(StandardPath('/a/b'), parents=True)
     assert (tmp_path / 'a' / 'b').is_dir()
     with pytest.raises(InfFsDirectoryNotEmptyError):
@@ -113,12 +128,12 @@ def test_mkdir_and_rmdir(tmp_path: Path) -> None:
 
 def test_root_rmdir_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(InfFsUnsupportedOperationError):
-        HostDirectory(tmp_path).rmdir(StandardPath('/'))
+        _host(tmp_path).rmdir(StandardPath('/'))
 
 
 def test_unlink_and_missing_ok(tmp_path: Path) -> None:
-    fs = HostDirectory(tmp_path)
-    fs.write_bytes(StandardPath('/a.bin'), b'1')
+    fs = _host(tmp_path)
+    write_bytes(fs, StandardPath('/a.bin'), b'1')
     fs.unlink(StandardPath('/a.bin'))
     fs.unlink(StandardPath('/a.bin'), missing_ok=True)
     with pytest.raises(InfFsNotFoundError):
@@ -126,13 +141,13 @@ def test_unlink_and_missing_ok(tmp_path: Path) -> None:
 
 
 def test_error_mapping(tmp_path: Path) -> None:
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     fs.mkdir(StandardPath('/dir'))
-    fs.write_bytes(StandardPath('/dir/x'), b'x')
+    write_bytes(fs, StandardPath('/dir/x'), b'x')
     with pytest.raises(InfFsNotFoundError):
-        fs.read_bytes(StandardPath('/missing'))
+        read_bytes(fs, StandardPath('/missing'))
     with pytest.raises(InfFsIsADirectoryError):
-        fs.read_bytes(StandardPath('/dir'))
+        read_bytes(fs, StandardPath('/dir'))
     with pytest.raises(InfFsAlreadyExistsError):
         fs.mkdir(StandardPath('/dir'))
     with pytest.raises(InfFsIsADirectoryError):
@@ -143,7 +158,7 @@ def test_error_mapping(tmp_path: Path) -> None:
 
 def test_parent_traversal_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(InfFsInvalidPathError):
-        HostDirectory(tmp_path).read_bytes(StandardPath('/../outside'))
+        read_bytes(_host(tmp_path), StandardPath('/../outside'))
 
 
 def test_symlink_outside_root_is_rejected(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
@@ -151,11 +166,11 @@ def test_symlink_outside_root_is_rejected(tmp_path: Path, tmp_path_factory: pyte
     secret = outside / 'secret.bin'
     secret.write_bytes(b'secret')
     _make_symlink(secret, tmp_path / 'link')
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     with pytest.raises(InfFsPathEscapeError):
-        fs.read_bytes(StandardPath('/link'))
+        read_bytes(fs, StandardPath('/link'))
     with pytest.raises(InfFsPathEscapeError):
-        fs.write_bytes(StandardPath('/link'), b'x')
+        write_bytes(fs, StandardPath('/link'), b'x')
     with pytest.raises(InfFsPathEscapeError):
         fs.stat(StandardPath('/link'))
 
@@ -164,26 +179,26 @@ def test_symlinked_parent_escape_is_rejected(tmp_path: Path, tmp_path_factory: p
     outside = tmp_path_factory.mktemp('outside-dir')
     (outside / 'secret.bin').write_bytes(b'secret')
     _make_symlink(outside, tmp_path / 'linkdir')
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     with pytest.raises(InfFsPathEscapeError):
-        fs.read_bytes(StandardPath('/linkdir/secret.bin'))
+        read_bytes(fs, StandardPath('/linkdir/secret.bin'))
     with pytest.raises(InfFsPathEscapeError):
-        fs.write_bytes(StandardPath('/linkdir/new.bin'), b'x')
+        write_bytes(fs, StandardPath('/linkdir/new.bin'), b'x')
 
 
 def test_symlink_inside_root_is_followed(tmp_path: Path) -> None:
-    fs = HostDirectory(tmp_path)
-    fs.write_bytes(StandardPath('/target.bin'), b'data')
+    fs = _host(tmp_path)
+    write_bytes(fs, StandardPath('/target.bin'), b'data')
     _make_symlink(tmp_path / 'target.bin', tmp_path / 'link')
     assert fs.stat(StandardPath('/link')).kind is FileKind.FILE
-    assert fs.read_bytes(StandardPath('/link')) == b'data'
+    assert read_bytes(fs, StandardPath('/link')) == b'data'
     fs.unlink(StandardPath('/link'))
     assert (tmp_path / 'target.bin').exists()
     assert not (tmp_path / 'link').exists()
 
 
 def test_native_path_is_contained(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     assert fs.native_path(StandardPath('/a.bin')) == tmp_path.resolve() / 'a.bin'
     outside = tmp_path_factory.mktemp('outside-native')
     _make_symlink(outside / 'x.bin', tmp_path / 'link')
@@ -193,19 +208,71 @@ def test_native_path_is_contained(tmp_path: Path, tmp_path_factory: pytest.TempP
 
 def test_mount_integration(tmp_path: Path) -> None:
     vfs = MountTable()
-    vfs.mount(StandardPath('/host'), HostDirectory(tmp_path))
-    vfs.write_bytes(StandardPath('/host/x.bin'), b'vfs')
+    vfs.mount(StandardPath('/host'), _host(tmp_path))
+    write_bytes(vfs, StandardPath('/host/x.bin'), b'vfs')
     assert (tmp_path / 'x.bin').read_bytes() == b'vfs'
-    assert vfs.read_bytes(StandardPath('/host/x.bin')) == b'vfs'
+    assert read_bytes(vfs, StandardPath('/host/x.bin')) == b'vfs'
     with pytest.raises(InfFsNotFoundError) as excinfo:
-        vfs.read_bytes(StandardPath('/host/missing'))
+        read_bytes(vfs, StandardPath('/host/missing'))
     assert excinfo.value.path == StandardPath('/host/missing')
 
 
 def test_file_info_carries_mtime(tmp_path: Path) -> None:
     (tmp_path / 'x.bin').write_bytes(b'x')
-    fs = HostDirectory(tmp_path)
+    fs = _host(tmp_path)
     info = fs.stat(StandardPath('/x.bin'))
     assert info.mtime_ns is not None
     child = next(iter(fs.iterdir(StandardPath('/'))))
     assert child.mtime_ns is not None
+
+
+def test_open_handle_is_raw_io_and_fstat(tmp_path: Path) -> None:
+    write_bytes(_host(tmp_path), StandardPath('/a.bin'), b'hello')
+    fs = _host(tmp_path)
+    with fs.open(StandardPath('/a.bin')) as handle:
+        assert isinstance(handle, io.RawIOBase)
+        assert handle.fileno() >= 0
+        assert handle.read(2) == b'he'
+        info = handle.stat()
+        assert info.kind is FileKind.FILE
+        assert info.size == 5
+        assert info.mtime_ns is not None
+
+
+def test_open_write_only_rejects_read(tmp_path: Path) -> None:
+    fs = _host(tmp_path)
+    with fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE | OpenMode.CREATE) as handle:
+        assert handle.writable()
+        assert not handle.readable()
+        handle.write(b'abc')
+        with pytest.raises(io.UnsupportedOperation):
+            handle.read(1)
+    assert (tmp_path / 'a.bin').read_bytes() == b'abc'
+
+
+def test_open_append_and_truncate(tmp_path: Path) -> None:
+    fs = _host(tmp_path)
+    write_bytes(fs, StandardPath('/a.bin'), b'abc')
+    with fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE | OpenMode.APPEND) as handle:
+        handle.write(b'de')
+    with fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE_TRUNCATE) as handle:
+        handle.write(b'x')
+        handle.truncate(1)
+    assert (tmp_path / 'a.bin').read_bytes() == b'x'
+
+
+def test_open_exclusive_rejects_existing(tmp_path: Path) -> None:
+    fs = _host(tmp_path)
+    write_bytes(fs, StandardPath('/a.bin'), b'abc')
+    with pytest.raises(InfFsAlreadyExistsError):
+        fs.open(StandardPath('/a.bin'), mode=OpenMode.WRITE | OpenMode.CREATE | OpenMode.EXCLUSIVE)
+
+
+def test_open_symlink_escape_is_rejected(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
+    outside = tmp_path_factory.mktemp('outside-open')
+    _make_symlink(outside / 'secret.bin', tmp_path / 'link')
+    fs = _host(tmp_path)
+    with pytest.raises(InfFsPathEscapeError):
+        fs.open(StandardPath('/link'))
+    with pytest.raises(InfFsPathEscapeError):
+        fs.open(StandardPath('/link'), mode=OpenMode.WRITE | OpenMode.CREATE)

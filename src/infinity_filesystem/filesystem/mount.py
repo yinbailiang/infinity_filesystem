@@ -16,8 +16,16 @@ from ..errors import (
     InfFsUnsupportedOperationError,
 )
 from ..path import StandardPath
-from ._backend_paths import is_case_sensitive
-from .protocol import FileInfo, FileKind, ReadableFileSystem, WritableFileSystem
+from .protocol import (
+    FileHandle,
+    FileInfo,
+    FileKind,
+    OpenMode,
+    ReadableFileSystem,
+    WritableFileSystem,
+    is_case_sensitive,
+    validate_open_mode,
+)
 
 __all__ = ['Mount', 'MountTable']
 
@@ -175,18 +183,19 @@ class MountTable:
         for name in sorted(entries):
             yield entries[name]
 
-    def read_bytes(self, path: StandardPath) -> bytes:
+    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
+        validate_open_mode(mode)
         normalized = _normalize(path)
         routed = self._route(normalized.parts)
         if routed is None:
             raise InfFsMountNotFoundError('路径未挂载', path=normalized)
         mount, local = routed
-        return self._call(normalized, lambda: mount.filesystem.read_bytes(local))
-
-    def write_bytes(self, path: StandardPath, data: bytes) -> None:
-        normalized = _normalize(path)
-        fs, local = self._require_writable(normalized)
-        self._call(normalized, lambda: fs.write_bytes(local, data))
+        if mode & OpenMode.WRITE:
+            if mount.readonly:
+                raise InfFsReadOnlyError('挂载点是只读的', path=normalized)
+            if not isinstance(mount.filesystem, WritableFileSystem):
+                raise InfFsUnsupportedOperationError('后端不支持写操作', path=normalized)
+        return self._call(normalized, lambda: mount.filesystem.open(local, mode=mode))
 
     def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
         normalized = _normalize(path)

@@ -28,6 +28,10 @@ classifiers = [
 requires-python = ">=3.12"
 dependencies = []
 
+[project.optional-dependencies]
+# 只读 FUSE 挂载；仅显式安装时引入，核心包保持零依赖
+fuse = ['mfusepy>=3.2,<4; sys_platform != "win32"']
+
 [dependency-groups]
 # 测试组
 test = [
@@ -40,6 +44,7 @@ dev = [
     "pyright",
     "pre-commit>=4.0",
     "infinity-agent-kit>=1.1.0",
+    "mfusepy>=3.2,<4",
     { include-group = "test" },
 ]
 
@@ -86,6 +91,7 @@ typeCheckingMode = "strict"
 pythonVersion = "3.12"
 reportMissingTypeStubs = false
 reportMissingImports = "error"
+stubPath = "typings"
 include = ["src", "tests"]
 exclude = ["**/node_modules", "**/__pycache__", "**/.*", ".venv", "build"]
 venvPath = "."

@@ -8,10 +8,18 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from ..errors import InfFsPermissionError
+from ..errors import InfFsPermissionError, InfFsUnsupportedOperationError
 from ..path import StandardPath
-from ._backend_paths import is_case_sensitive, split_backend_path
-from .protocol import FileInfo, ReadableFileSystem, WritableFileSystem
+from .protocol import (
+    FileHandle,
+    FileInfo,
+    OpenMode,
+    ReadableFileSystem,
+    WritableFileSystem,
+    is_case_sensitive,
+    split_backend_path,
+    validate_open_mode,
+)
 
 __all__ = [
     'Access',
@@ -158,9 +166,12 @@ class ReadOnlyPolicyFileSystem:
         _check(self._policy, path, Access.READ)
         yield from _iter_allowed(self._policy, path, self._inner.iterdir(path))
 
-    def read_bytes(self, path: StandardPath) -> bytes:
+    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
+        validate_open_mode(mode)
+        if mode & OpenMode.WRITE:
+            raise InfFsUnsupportedOperationError('只读策略包装拒绝写模式', path=path)
         _check(self._policy, path, Access.READ)
-        return self._inner.read_bytes(path)
+        return self._inner.open(path, mode=mode)
 
 
 class PolicyFileSystem:
@@ -183,13 +194,13 @@ class PolicyFileSystem:
         _check(self._policy, path, Access.READ)
         yield from _iter_allowed(self._policy, path, self._inner.iterdir(path))
 
-    def read_bytes(self, path: StandardPath) -> bytes:
-        _check(self._policy, path, Access.READ)
-        return self._inner.read_bytes(path)
-
-    def write_bytes(self, path: StandardPath, data: bytes) -> None:
-        _check(self._policy, path, Access.WRITE)
-        self._inner.write_bytes(path, data)
+    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
+        validate_open_mode(mode)
+        if mode & OpenMode.READ:
+            _check(self._policy, path, Access.READ)
+        if mode & OpenMode.WRITE:
+            _check(self._policy, path, Access.WRITE)
+        return self._inner.open(path, mode=mode)
 
     def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
         _check(self._policy, path, Access.WRITE)

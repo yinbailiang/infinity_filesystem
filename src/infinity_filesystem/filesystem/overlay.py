@@ -18,8 +18,18 @@ from ..errors import (
     InfFsUnsupportedOperationError,
 )
 from ..path import AnyPath, StandardPath
-from ._backend_paths import is_case_sensitive, split_backend_path
-from .protocol import FileInfo, FileKind, ReadableFileSystem, WritableFileSystem
+from .helpers import read_bytes, write_bytes
+from .protocol import (
+    FileHandle,
+    FileInfo,
+    FileKind,
+    OpenMode,
+    ReadableFileSystem,
+    WritableFileSystem,
+    is_case_sensitive,
+    split_backend_path,
+    validate_open_mode,
+)
 
 __all__ = ['OverlayFileSystem', 'OverlayStrategy']
 
@@ -135,7 +145,7 @@ class OverlayFileSystem:
                 logger.warning('忽略非文件 whiteout 标记: %s', entry.name)
                 continue
             try:
-                raw = self._upper.read_bytes(self._whiteout_dir / entry.name)
+                raw = read_bytes(self._upper, self._whiteout_dir / entry.name)
             except InfFsError:
                 logger.warning('忽略无法读取的 whiteout 标记: %s', entry.name)
                 continue
@@ -155,7 +165,7 @@ class OverlayFileSystem:
 
     def _persist_whiteout(self, parts: tuple[str, ...]) -> None:
         self._upper.mkdir(self._whiteout_dir, parents=True, exist_ok=True)
-        self._upper.write_bytes(self._whiteout_marker(parts), str(self._join_parts(parts)).encode('utf-8'))
+        write_bytes(self._upper, self._whiteout_marker(parts), str(self._join_parts(parts)).encode('utf-8'))
 
     # ---- 图层查询 ----
 
@@ -244,16 +254,37 @@ class OverlayFileSystem:
         for name in sorted(entries):
             yield entries[name]
 
-    def read_bytes(self, path: StandardPath) -> bytes:
+    def open(self, path: StandardPath, *, mode: OpenMode = OpenMode.READ) -> FileHandle:
+        validate_open_mode(mode)
+        parts = split_backend_path(path)
+        self._reject_reserved(parts, path)
+        if not mode & OpenMode.WRITE:
+            resolved = self._resolve(path)
+            if resolved is None:
+                raise InfFsNotFoundError('路径不存在', path=path)
+            source, info = resolved
+            if info.kind is FileKind.DIRECTORY:
+                raise InfFsIsADirectoryError('目标是目录', path=path)
+            if info.kind is not FileKind.FILE:
+                raise InfFsUnsupportedOperationError('目标不是普通文件', path=path)
+            return source.open(path, mode=mode)
+        if not parts:
+            raise InfFsIsADirectoryError('根目录不可打开', path=path)
+        self._materialize_parents(path, create_missing=False)
         resolved = self._resolve(path)
-        if resolved is None:
-            raise InfFsNotFoundError('路径不存在', path=path)
-        source, info = resolved
-        if info.kind is FileKind.DIRECTORY:
-            raise InfFsIsADirectoryError('目标是目录', path=path)
-        if info.kind is not FileKind.FILE:
-            raise InfFsUnsupportedOperationError('目标不是普通文件', path=path)
-        return source.read_bytes(path)
+        if resolved is not None:
+            kind = resolved[1].kind
+            if kind is FileKind.DIRECTORY:
+                raise InfFsIsADirectoryError('目标是目录', path=path)
+            if kind is not FileKind.FILE:
+                raise InfFsUnsupportedOperationError('目标不是普通文件', path=path)
+        upper_entry = self._stat_or_none(self._upper, path)
+        lower_entry = self._lower_entry(path)
+        if mode & OpenMode.EXCLUSIVE and resolved is not None:
+            raise InfFsAlreadyExistsError('目标已存在', path=path)
+        if upper_entry is None and lower_entry is not None and not mode & OpenMode.TRUNCATE:
+            write_bytes(self._upper, path, read_bytes(self._lower, path))
+        return self._upper.open(path, mode=mode)
 
     def _materialize_parents(self, path: StandardPath, *, create_missing: bool) -> None:
         parts = split_backend_path(path)
@@ -271,13 +302,6 @@ class OverlayFileSystem:
                 self._upper.mkdir(sub, parents=False, exist_ok=True)
             except InfFsAlreadyExistsError as exc:
                 raise InfFsNotADirectoryError('上层路径不是目录', path=path) from exc
-
-    def write_bytes(self, path: StandardPath, data: bytes) -> None:
-        self._materialize_parents(path, create_missing=False)
-        resolved = self._resolve(path)
-        if resolved is not None and resolved[1].kind is FileKind.DIRECTORY:
-            raise InfFsIsADirectoryError('目标是目录', path=path)
-        self._upper.write_bytes(path, data)
 
     def mkdir(self, path: StandardPath, *, parents: bool = False, exist_ok: bool = False) -> None:
         parts = split_backend_path(path)
