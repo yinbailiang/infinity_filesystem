@@ -14,6 +14,7 @@ from infinity_filesystem import (
     InfFsDirectoryNotEmptyError,
     InfFsInvalidPathError,
     InfFsIsADirectoryError,
+    InfFsNotADirectoryError,
     InfFsNotFoundError,
     InfFsPathEscapeError,
     InfFsPermissionError,
@@ -25,6 +26,7 @@ from infinity_filesystem.filesystem.backend import HostDirectory
 from infinity_filesystem.filesystem.capabilities import (
     AclReadCapability,
     AclWriteCapability,
+    ClockKind,
     FileKind,
     PosixModeReadCapability,
     PosixModeReadHandler,
@@ -146,7 +148,10 @@ def test_create_write_read_roundtrip(tmp_path: Path) -> None:
         assert writable.write(b'EY') == 2
     assert capability_object.pos == 3
     assert read_file(fs) == b'hEYlo'
-    with stat_of(fs) as stat:
+    (stat_capability,) = acquire[StatCapability](fs, FILE)
+    assert stat_capability.mtime is not None
+    assert stat_capability.mtime.clock is ClockKind.WALL
+    with stat_capability as stat:
         info = stat.stat()
     assert info.kind is FileKind.FILE
     assert info.size == 5
@@ -260,6 +265,7 @@ def test_capability_close_is_idempotent(tmp_path: Path) -> None:
         read_all(readable)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows 不允许重命名仍被打开的文件')
 def test_sync_is_fd_bound(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
@@ -270,6 +276,26 @@ def test_sync_is_fd_bound(tmp_path: Path) -> None:
         sync.sync()  # 仍指向旧 inode，不因路径改名而失效
     with sync_of(fs, StandardPath('/b.infd')) as sync:
         sync.sync()
+
+
+def test_sync_file_capability_is_available_on_every_platform(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    with sync_of(fs, FILE) as sync:
+        sync.sync()
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows 不支持 POSIX 权限与目录 fsync')
+def test_windows_unsupported_capabilities(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    resolved_file = fs.resolve(FILE)
+    resolved_root = fs.resolve(ROOT)
+    assert not isinstance(resolved_file, Absent)
+    assert not isinstance(resolved_root, Absent)
+    assert resolved_file.probe(PosixModeReadCapability) is Unsupported
+    assert resolved_file.probe(PosixModeWriteCapability) is Unsupported
+    assert resolved_root.probe(SyncCapability) is Unsupported
 
 
 @pytest.mark.skipif(os.name == 'nt' or os.geteuid() == 0, reason='POSIX 权限语义（root 不受限制）')
@@ -309,6 +335,44 @@ def test_error_mapping(tmp_path: Path) -> None:
             root.rmdir('sub')
         with pytest.raises(InfFsIsADirectoryError):
             root.unlink('sub')
+        with pytest.raises(InfFsNotADirectoryError):
+            root.rmdir('a.infd')
+
+
+def test_replace_and_rename_without_open_handles(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    with writable_directory(fs) as root:
+        root.replace('a.infd', b'new!')
+        root.rename('a.infd', 'b.infd')
+    assert read_file(fs, StandardPath('/b.infd')) == b'new!'
+    with pytest.raises(InfFsNotFoundError):
+        read_file(fs, FILE)
+    with writable_directory(fs) as root:
+        root.mkdir('sub')
+        with pytest.raises(InfFsIsADirectoryError):
+            root.replace('sub', b'x')
+
+
+def test_capability_probes_validate_node_kind(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    with writable_directory(fs) as root:
+        root.mkdir('sub')
+    resolved_file = fs.resolve(FILE)
+    resolved_dir = fs.resolve(StandardPath('/sub'))
+    assert not isinstance(resolved_file, Absent)
+    assert not isinstance(resolved_dir, Absent)
+    with pytest.raises(InfFsIsADirectoryError):
+        resolved_dir.probe(WritableFileCapability)
+    with pytest.raises(InfFsIsADirectoryError):
+        resolved_dir.probe(SeekableFileCapability)
+    with pytest.raises(InfFsIsADirectoryError):
+        resolved_dir.probe(TruncateFileCapability)
+    with pytest.raises(InfFsNotADirectoryError):
+        resolved_file.probe(ReadableDirectoryCapability)
+    with pytest.raises(InfFsNotADirectoryError):
+        resolved_file.probe(WritableDirectoryCapability)
 
 
 def test_path_containment(tmp_path: Path) -> None:

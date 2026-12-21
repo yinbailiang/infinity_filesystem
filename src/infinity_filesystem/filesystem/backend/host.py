@@ -423,6 +423,8 @@ class _HostWritableDirectoryCapability(WritableDirectoryCapability):
 
     def create(self, name: str, data: bytes) -> None:
         target = self._child(name)
+        if target.exists():
+            raise InfFsAlreadyExistsError('条目已存在', path=self._path / name)
         try:
             descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         except OSError as exc:
@@ -465,6 +467,8 @@ class _HostWritableDirectoryCapability(WritableDirectoryCapability):
 
     def unlink(self, name: str) -> None:
         target = self._child(name)
+        if target.is_dir() and not target.is_symlink():
+            raise InfFsIsADirectoryError('目标路径是目录', path=self._path / name)
         try:
             os.unlink(target)
         except OSError as exc:
@@ -479,6 +483,8 @@ class _HostWritableDirectoryCapability(WritableDirectoryCapability):
 
     def rmdir(self, name: str) -> None:
         target = self._child(name)
+        if target.exists() and not target.is_dir():
+            raise InfFsNotADirectoryError('目标路径不是目录', path=self._path / name)
         try:
             os.rmdir(target)
         except OSError as exc:

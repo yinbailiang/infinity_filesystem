@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import PurePosixPath, PureWindowsPath
 
 import pytest
@@ -27,7 +28,10 @@ def test_str_arguments_are_language_paths() -> None:
 
 
 def test_from_native_converts_native_path() -> None:
-    assert str(StandardPath.from_native(PurePosixPath('a/b'))) == 'a/b'
+    if os.name == 'nt':
+        assert str(StandardPath.from_native(PureWindowsPath('a\\b'))) == 'a/b'
+    else:
+        assert str(StandardPath.from_native(PurePosixPath('a/b'))) == 'a/b'
 
 
 class _NativePathLike:
