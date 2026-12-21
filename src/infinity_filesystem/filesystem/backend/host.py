@@ -636,6 +636,14 @@ class HostDirectory:
             raise InfFsPathEscapeError('路径解析越出后端根', path=path)
         return candidate
 
+    def _has_file_prefix(self, path: StandardPath) -> bool:
+        current = self._root
+        for part in path.parts[1:-1]:
+            current = current / part
+            if current.exists() and not current.is_dir():
+                return True
+        return False
+
     def resolve(self, path: StandardPath) -> Resolved:
         try:
             native = self._native(path)
@@ -643,6 +651,8 @@ class HostDirectory:
         except (InfFsPathError, InfFsAccessError) as exc:
             return Absent(exc)
         except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and self._has_file_prefix(path):
+                return Absent(InfFsNotADirectoryError('路径分量不是目录', path=path))
             error = _map_os_error(exc, path)
             if isinstance(error, InfFsPathError | InfFsAccessError):
                 return Absent(error)
