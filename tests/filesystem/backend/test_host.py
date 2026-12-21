@@ -375,6 +375,76 @@ def test_capability_probes_validate_node_kind(tmp_path: Path) -> None:
         resolved_file.probe(WritableDirectoryCapability)
 
 
+def test_directory_name_validation_and_missing_entries(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    with writable_directory(fs) as root:
+        with pytest.raises(InfFsInvalidPathError):
+            root.create('nested/name', b'')
+        with pytest.raises(InfFsInvalidPathError):
+            root.rename('a.infd', 'nested/name')
+        with pytest.raises(InfFsNotFoundError):
+            root.unlink('missing')
+        with pytest.raises(InfFsNotFoundError):
+            root.rename('missing', 'other')
+        with pytest.raises(InfFsNotFoundError):
+            root.rmdir('missing')
+
+
+def test_resolve_rejects_child_of_file_and_missing(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    child = fs.resolve(StandardPath('/a.infd/child'))
+    assert isinstance(child, Absent)
+    assert isinstance(child.error, InfFsNotADirectoryError)
+    missing = fs.resolve(StandardPath('/missing'))
+    assert isinstance(missing, Absent)
+    assert isinstance(missing.error, InfFsNotFoundError)
+
+
+def test_host_directory_requires_directory_root(tmp_path: Path) -> None:
+    with pytest.raises(InfFsNotFoundError):
+        HostDirectory(tmp_path / 'missing')
+
+
+def test_capability_enter_maps_missing_file_errors(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    (readable_capability,) = acquire[ReadableFileCapability](fs, FILE)
+    (writable_capability,) = acquire[WritableFileCapability](fs, FILE)
+    (truncate_capability,) = acquire[TruncateFileCapability](fs, FILE)
+    (stat_capability,) = acquire[StatCapability](fs, FILE)
+    (tmp_path / 'a.infd').unlink()
+    with pytest.raises(InfFsNotFoundError):
+        with readable_capability:
+            pass
+    with pytest.raises(InfFsNotFoundError):
+        with writable_capability:
+            pass
+    with pytest.raises(InfFsNotFoundError):
+        with truncate_capability:
+            pass
+    with pytest.raises(InfFsNotFoundError):
+        with stat_capability as stat:
+            stat.stat()
+
+
+def test_seek_and_truncate_reject_invalid_arguments(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    (seek_capability,) = acquire[SeekableFileCapability](fs, FILE)
+    with seek_capability as seekable:
+        assert seekable.seek(1, os.SEEK_SET) == 1
+        assert seekable.seek(1, os.SEEK_CUR) == 2
+        with pytest.raises(ValueError):
+            seekable.seek(0, 999)
+        with pytest.raises(ValueError):
+            seekable.seek(-1, os.SEEK_SET)
+    with truncate_file(fs) as truncate:
+        with pytest.raises(ValueError):
+            truncate.truncate(-1)
+
+
 def test_path_containment(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     with pytest.raises(InfFsInvalidPathError):

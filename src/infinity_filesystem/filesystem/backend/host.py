@@ -536,10 +536,17 @@ class _HostSyncCapability(SyncCapability):
 
     def __enter__(self) -> SyncHandler:
         try:
-            try:
-                descriptor = os.open(self._native, os.O_RDONLY)
-            except PermissionError:
-                descriptor = os.open(self._native, os.O_WRONLY)
+            if is_windows():
+                # Windows 的 FlushFileBuffers 需要写句柄，只读句柄 fsync 会报 EBADF
+                try:
+                    descriptor = os.open(self._native, os.O_RDWR)
+                except PermissionError:
+                    descriptor = os.open(self._native, os.O_WRONLY)
+            else:
+                try:
+                    descriptor = os.open(self._native, os.O_RDONLY)
+                except PermissionError:
+                    descriptor = os.open(self._native, os.O_WRONLY)
         except OSError as exc:
             raise _map_os_error(exc, self._path) from exc
         self._descriptor = descriptor
