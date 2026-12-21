@@ -2,30 +2,54 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import TypeForm, cast
+
 import pytest
 
-from infinity_filesystem import InfFsUnsupportedOperationError, StandardPath
-from infinity_filesystem.filesystem import acquire_at, capability, read_all, walk
+from infinity_filesystem import StandardPath
+from infinity_filesystem.filesystem import (
+    Absent,
+    Capability,
+    File,
+    Resolved,
+    Unknown,
+    Unsupported,
+    acquire,
+    acquire_at,
+    read_all,
+    walk,
+)
 from infinity_filesystem.filesystem.backend import MemoryFileSystem
 from infinity_filesystem.filesystem.capabilities import (
-    Cursor,
     ReadableDirectoryCapability,
     ReadableFileCapability,
     WritableDirectoryCapability,
+    WritableDirectoryHandler,
 )
 
 ROOT = StandardPath('/')
 
 
+@contextmanager
+def writable_directory(
+    fs: MemoryFileSystem, path: StandardPath = ROOT
+) -> Generator[WritableDirectoryHandler, None, None]:
+    (capability_object,) = acquire[WritableDirectoryCapability](fs, path)
+    with capability_object as directory:
+        yield directory
+
+
 def make_fs() -> MemoryFileSystem:
     fs = MemoryFileSystem()
-    root = fs.acquire_capability(ROOT, WritableDirectoryCapability)
-    root.create('a.infd', b'x')
-    root.mkdir('m')
-    root.mkdir('sub')
-    root.create('z.infd', b'')
-    sub = fs.acquire_capability(ROOT / 'sub', WritableDirectoryCapability)
-    sub.create('b.infd', b'y')
+    with writable_directory(fs) as root:
+        root.create('a.infd', b'x')
+        root.mkdir('m')
+        root.mkdir('sub')
+        root.create('z.infd', b'')
+    with writable_directory(fs, ROOT / 'sub') as sub:
+        sub.create('b.infd', b'y')
     return fs
 
 
@@ -49,10 +73,25 @@ def test_walk_skips_absent_root_and_reports_reason() -> None:
     assert skipped == [('/missing', 'absent')]
 
 
+class _UnreadableInode:
+    def __init__(self, inner: File) -> None:
+        self._inner = inner
+        self.f_pos = inner.f_pos
+
+    def probe[CapabilityType: Capability](
+        self, capability: TypeForm[CapabilityType]
+    ) -> CapabilityType | Unsupported | Unknown:
+        if cast(type[Capability], capability) is ReadableDirectoryCapability:
+            return Unsupported
+        return self._inner.probe(capability)
+
+
 class UnreadableDirectoryFileSystem(MemoryFileSystem):
-    @capability
-    def _readable_directory(self, path: StandardPath) -> ReadableDirectoryCapability:
-        raise InfFsUnsupportedOperationError('backend rejects listing', path=path)
+    def resolve(self, path: StandardPath) -> Resolved:
+        resolved = super().resolve(path)
+        if isinstance(resolved, Absent):
+            return resolved
+        return _UnreadableInode(resolved)
 
 
 def test_walk_reports_unsupported_directories() -> None:
@@ -67,8 +106,8 @@ def test_walk_reports_unsupported_directories() -> None:
 
 def test_acquire_at_acquires_single_child() -> None:
     fs = make_fs()
-    readable = acquire_at(fs, ROOT / 'sub', 'b.infd', ReadableFileCapability)
-    assert read_all(readable, Cursor()) == b'y'
+    with acquire_at(fs, ROOT / 'sub', 'b.infd', ReadableFileCapability) as readable:
+        assert read_all(readable) == b'y'
 
 
 def test_acquire_at_rejects_multi_segment_names() -> None:

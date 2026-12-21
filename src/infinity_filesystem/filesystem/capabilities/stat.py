@@ -1,22 +1,33 @@
-"""``stat`` 能力：per-path 语义随能力携带，per-call 值由调用返回。"""
+"""``stat`` 能力：句柄携带 per-path 语义，处理器返回 per-call 快照。"""
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from abc import abstractmethod
+from inspect import Traceback
+from typing import ClassVar, Protocol, runtime_checkable
 
-from ..protocol import Capability
+from ..protocol import Capability, CapabilityHandler
 from .records import FileInfo, MtimeInfo
 
-__all__ = ['StatCapability']
+__all__ = ['StatCapability', 'StatHandler']
 
 
-@dataclass(frozen=True, kw_only=True)
+@runtime_checkable
+class StatHandler(CapabilityHandler, Protocol):
+    """``stat`` 处理器；``stat()`` 返回元数据快照。"""
+
+    def stat(self) -> FileInfo: ...
+
+
 class StatCapability(Capability):
-    """绑定路径的 ``stat`` 能力；``stat()`` 返回元数据快照。
+    """绑定路径的 ``stat`` 能力；元数据：``mtime`` 语义。"""
 
-    per-path 语义（mtime 时钟/分辨率/可设置性）随能力携带；per-call 值
-    （大小、当前 mtime）由调用返回。
-    """
+    kind: ClassVar[str] = 'stat'
 
-    kind: str = 'stat'
-    mtime: MtimeInfo | None = None
-    stat: Callable[[], FileInfo] = field(repr=False)
+    @property
+    @abstractmethod
+    def mtime(self) -> MtimeInfo | None: ...
+
+    @abstractmethod
+    def __enter__(self) -> StatHandler: ...
+
+    @abstractmethod
+    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...

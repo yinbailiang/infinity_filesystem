@@ -1,72 +1,84 @@
-"""按路径组合能力的便捷函数：``acquire_at`` 与 ``walk``。
-
-目录能力不隐式批量发放子项能力（避免一次授权得到整棵树）；
-需要按名获取子项能力时用 ``acquire_at``，需要遍历时用 ``walk``。
-
-``walk`` 不做符号链接 / 环检测（``DirectoryEntry.kind`` 目前不含 LINK）；
-未来引入链接节点时，调用者需自行限制深度或跳过。
-"""
+"""遍历助手：``walk`` 与 ``acquire_at``。"""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from typing import TypeForm, cast
 
+from ..errors import InfFsUnknownCapabilityError, InfFsUnsupportedCapabilityError
 from ..path import StandardPath
 from .capabilities import DirectoryEntry, FileKind, ReadableDirectoryCapability
-from .protocol import Absent, Capability, FileSystem, Known, Unknown, Unsupported
+from .protocol import Absent, Capability, FileSystem, Unknown, Unsupported
 
 __all__ = ['acquire_at', 'walk']
 
+type SkipCallback = Callable[[StandardPath, str], None]
 
-def acquire_at[TCapability: Capability](
+
+def _report(on_skip: SkipCallback | None, path: StandardPath, reason: str) -> None:
+    if on_skip is not None:
+        on_skip(path, reason)
+
+
+def _read_directory(
     file_system: FileSystem,
-    directory: StandardPath,
-    name: str,
-    capability: type[TCapability],
-) -> TCapability:
-    """获取 ``directory`` 下直接子项 ``name`` 上的能力。
-
-    ``name`` 必须是单个路径分量；多段/空名字抛 ``ValueError``
-    （与 ``WritableDirectoryCapability.create`` 的条目名约定保持一致）。
-    """
-    if not name or '/' in name:
-        raise ValueError(f'name 必须是单个路径分量：{name!r}')
-    return file_system.acquire_capability(directory / name, capability)
-
-
-def _skip_reason(probed: Unknown | Unsupported | Absent) -> str:
-    if isinstance(probed, Absent):
-        return 'absent'
-    if isinstance(probed, Unsupported):
-        return 'unsupported'
-    return 'unknown'
+    path: StandardPath,
+    on_skip: SkipCallback | None,
+) -> tuple[DirectoryEntry, ...] | None:
+    resolved = file_system.resolve(path)
+    if isinstance(resolved, Absent):
+        _report(on_skip, path, 'absent')
+        return None
+    probed = resolved.probe(ReadableDirectoryCapability)
+    if probed is Unknown:
+        _report(on_skip, path, 'unknown')
+        return None
+    if probed is Unsupported:
+        _report(on_skip, path, 'unsupported')
+        return None
+    with probed as handler:
+        return tuple(handler.entries())
 
 
 def walk(
     file_system: FileSystem,
     root: StandardPath,
     *,
-    on_skip: Callable[[StandardPath, str], None] | None = None,
+    on_skip: SkipCallback | None = None,
 ) -> Iterator[tuple[StandardPath, DirectoryEntry]]:
-    """深度优先（前序）遍历，产出 ``(父目录路径, 条目)``。
-
-    - 同一层内子目录按 ``entries()`` 的产出顺序访问；
-    - 无法枚举的位置（``Unknown`` / ``Unsupported`` / ``Absent``）跳过；
-      提供 ``on_skip(path, reason)`` 可收到跳过原因
-      （``'unknown'`` / ``'unsupported'`` / ``'absent'``）；
-    - 不做符号链接 / 环检测；遍历过程中被删除的目录按 ``Absent`` 跳过。
-    """
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        probed = file_system.probe_capability(current, ReadableDirectoryCapability)
-        if not isinstance(probed, Known):
-            if on_skip is not None:
-                on_skip(current, _skip_reason(probed))
+    """前序 DFS 遍历；同层保持 ``entries()`` 顺序，不可读目录通过 ``on_skip`` 报告。"""
+    pending: list[StandardPath] = [root]
+    while pending:
+        current = pending.pop()
+        entries = _read_directory(file_system, current, on_skip)
+        if entries is None:
             continue
-        children: list[StandardPath] = []
-        for entry in probed.capability.entries():
+        child_directories: list[StandardPath] = []
+        for entry in entries:
             yield current, entry
             if entry.kind is FileKind.DIRECTORY:
-                children.append(current / entry.name)
-        stack.extend(reversed(children))
+                child_directories.append(current / entry.name)
+        pending.extend(reversed(child_directories))
+
+
+def acquire_at[CapabilityType: Capability](
+    file_system: FileSystem,
+    directory: StandardPath,
+    name: str,
+    capability: TypeForm[CapabilityType],
+) -> CapabilityType:
+    """在目录下按单段条目名获取单个能力。"""
+    if not name or '/' in name or name in {'.', '..'}:
+        raise ValueError('name 必须是单段条目名')
+    path = directory / name
+    resolved = file_system.resolve(path)
+    if isinstance(resolved, Absent):
+        raise resolved.error
+    probed = resolved.probe(capability)
+    capability_class = cast(type[Capability], capability)
+    capability_name = capability_class.kind if hasattr(capability_class, 'kind') else capability_class.__qualname__
+    if probed is Unknown:
+        raise InfFsUnknownCapabilityError(f'后端不知道能力：{capability_name!r}', path=path)
+    if probed is Unsupported:
+        raise InfFsUnsupportedCapabilityError(f'后端不支持能力：{capability_name!r}', path=path)
+    return cast(CapabilityType, probed)

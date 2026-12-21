@@ -3,19 +3,44 @@
 from __future__ import annotations
 
 from .classification import WRITE_CAPABILITIES, is_write_capability
-from .directory import DirectoryEntry, ReadableDirectoryCapability, WritableDirectoryCapability
-from .file import ReadableFileCapability, SeekableFileCapability, TruncateFileCapability, WritableFileCapability
-from .mount import MountEntry, ReadableMountCapability, WritableMountCapability
+from .directory import (
+    DirectoryEntry,
+    ReadableDirectoryCapability,
+    ReadableDirectoryHandler,
+    WritableDirectoryCapability,
+    WritableDirectoryHandler,
+)
+from .file import (
+    ReadableFileCapability,
+    ReadableFileHandler,
+    SeekableFileCapability,
+    SeekableFileHandler,
+    TruncateFileCapability,
+    TruncateFileHandler,
+    WritableFileCapability,
+    WritableFileHandler,
+)
+from .mount import (
+    MountEntry,
+    ReadableMountCapability,
+    ReadableMountHandler,
+    WritableMountCapability,
+    WritableMountHandler,
+)
 from .names import CASEFOLD_NAMES, NFD_CASEFOLD_NAMES, POSIX_NAMES, WINDOWS_NAMES, NameSemantics
 from .permissions import (
     AclReadCapability,
+    AclReadHandler,
     AclWriteCapability,
+    AclWriteHandler,
     PosixModeReadCapability,
+    PosixModeReadHandler,
     PosixModeWriteCapability,
+    PosixModeWriteHandler,
 )
-from .records import ClockKind, Cursor, FileInfo, FileKind, MtimeInfo
-from .stat import StatCapability
-from .sync import SyncCapability
+from .records import ClockKind, FileInfo, FileKind, MtimeInfo
+from .stat import StatCapability, StatHandler
+from .sync import SyncCapability, SyncHandler
 
 __all__ = [
     'CASEFOLD_NAMES',
@@ -24,9 +49,10 @@ __all__ = [
     'WINDOWS_NAMES',
     'WRITE_CAPABILITIES',
     'AclReadCapability',
+    'AclReadHandler',
     'AclWriteCapability',
+    'AclWriteHandler',
     'ClockKind',
-    'Cursor',
     'DirectoryEntry',
     'FileInfo',
     'FileKind',
@@ -34,16 +60,28 @@ __all__ = [
     'MountEntry',
     'NameSemantics',
     'PosixModeReadCapability',
+    'PosixModeReadHandler',
     'PosixModeWriteCapability',
+    'PosixModeWriteHandler',
     'ReadableDirectoryCapability',
+    'ReadableDirectoryHandler',
     'ReadableFileCapability',
+    'ReadableFileHandler',
     'ReadableMountCapability',
+    'ReadableMountHandler',
     'SeekableFileCapability',
+    'SeekableFileHandler',
     'StatCapability',
+    'StatHandler',
     'SyncCapability',
+    'SyncHandler',
     'TruncateFileCapability',
+    'TruncateFileHandler',
     'WritableDirectoryCapability',
+    'WritableDirectoryHandler',
     'WritableFileCapability',
+    'WritableFileHandler',
     'WritableMountCapability',
+    'WritableMountHandler',
     'is_write_capability',
 ]

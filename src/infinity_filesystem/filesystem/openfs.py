@@ -1,29 +1,42 @@
-"""把能力适配为标准 IO：``openfs`` 返回 ``io.RawIOBase`` 句柄。
-
-结果可直接交给 ``io.BufferedReader`` / ``io.TextIOWrapper`` / ``shutil`` 等
-标准设施；``OpenMode`` 覆盖读、写、创建、截断、追加与排他创建。
-位置是显式共享的 ``Cursor``（对齐 ``f_pos``），由句柄创建并传给全部能力操作；
-流式后端不提供定位能力，但同样维护游标。
-"""
+"""``openfs``：能力到标准 ``io.RawIOBase`` 的适配与 OpenMode 语义。"""
 
 from __future__ import annotations
 
 import enum
 import io
 from collections.abc import Buffer
+from inspect import Traceback
+from typing import Callable, TypeForm, cast
 
-from ..errors import InfFsAlreadyExistsError, InfFsUnsupportedOperationError
+from ..errors import (
+    InfFsAlreadyExistsError,
+    InfFsUnknownCapabilityError,
+    InfFsUnsupportedCapabilityError,
+)
 from ..path import StandardPath
 from .capabilities import (
-    Cursor,
     ReadableFileCapability,
+    ReadableFileHandler,
     SeekableFileCapability,
+    SeekableFileHandler,
     SyncCapability,
+    SyncHandler,
     TruncateFileCapability,
+    TruncateFileHandler,
     WritableDirectoryCapability,
     WritableFileCapability,
+    WritableFileHandler,
 )
-from .protocol import Capability, FileSystem
+from .protocol import (
+    Absent,
+    Capability,
+    CapabilityHandler,
+    File,
+    FileSystem,
+    Unknown,
+    Unsupported,
+    acquire,
+)
 
 __all__ = ['FileHandle', 'OpenMode', 'openfs', 'validate_open_mode']
 
@@ -59,46 +72,141 @@ def validate_open_mode(mode: object) -> None:
         raise ValueError('EXCLUSIVE 需要 CREATE')
 
 
+def _capability_name[CapabilityType: Capability](capability_type: TypeForm[CapabilityType]) -> str:
+    capability_class = cast(type[Capability], capability_type)
+    return capability_class.kind if hasattr(capability_class, 'kind') else capability_class.__qualname__
+
+
+def _require[CapabilityType: Capability](
+    file: File,
+    capability_type: TypeForm[CapabilityType],
+    path: StandardPath,
+) -> CapabilityType:
+    probed = file.probe(capability_type)
+    if probed is Unknown:
+        raise InfFsUnknownCapabilityError(f'后端不知道能力：{_capability_name(capability_type)!r}', path=path)
+    if probed is Unsupported:
+        raise InfFsUnsupportedCapabilityError(f'后端不支持能力：{_capability_name(capability_type)!r}', path=path)
+    return cast(CapabilityType, probed)
+
+
+def _optional[CapabilityType: Capability](
+    file: File,
+    capability_type: TypeForm[CapabilityType],
+) -> CapabilityType | None:
+    probed = file.probe(capability_type)
+    if probed is Unknown or probed is Unsupported:
+        return None
+    return cast(CapabilityType, probed)
+
+
+def _enter(capability_object: Capability, entered: list[Capability]) -> CapabilityHandler:
+    handler = capability_object.__enter__()
+    entered.append(capability_object)
+    return handler
+
+
+def _exit_capability(
+    capability_object: Capability,
+    exc_type: type[BaseException] | None,
+    exc: BaseException | None,
+    tb: Traceback | None,
+) -> None:
+    exit_method = cast(
+        Callable[[type[BaseException] | None, BaseException | None, Traceback | None], None],
+        capability_object.__exit__,
+    )
+    exit_method(exc_type, exc, tb)
+
+
+def _create_empty(file_system: FileSystem, path: StandardPath) -> None:
+    (parent_capability,) = acquire[WritableDirectoryCapability](file_system, path.parent)
+    with parent_capability as parent:
+        parent.create(path.name, b'')
+
+
 class FileHandle(io.RawIOBase):
-    """基于正交文件能力的 ``io.RawIOBase``。
-
-    - 位置是显式共享的 ``Cursor``：读、写、定位操作都经由它，语义对齐 ``f_pos``；
-    - ``seek`` / ``SEEK_END`` 由 ``SeekableFileCapability`` 提供，流式后端缺失即不可定位；
-    - 追加模式忽略位置：写入走写能力的 ``append``，游标移到新末尾；
-    - 读/写能力按 ``OpenMode`` 正交获取，缺失即拒绝（含只读打开不可写）。
-    """
-
-    __slots__ = ('_append', '_cursor', '_readable', '_seekable', '_sync', '_writable')
-
-    _append: bool
-    _cursor: Cursor
-    _readable: ReadableFileCapability | None
-    _seekable: SeekableFileCapability | None
-    _sync: SyncCapability | None
-    _writable: WritableFileCapability | None
+    """把按 OpenMode 取得的能力组合成 ``io.RawIOBase``。"""
 
     def __init__(
         self,
         *,
-        owner: object,
-        readable: ReadableFileCapability | None = None,
-        writable: WritableFileCapability | None = None,
-        seekable: SeekableFileCapability | None = None,
-        sync: SyncCapability | None = None,
-        append: bool = False,
+        path: StandardPath,
+        capabilities: list[Capability],
+        read_handler: ReadableFileHandler | None,
+        write_handler: WritableFileHandler | None,
+        seek_handler: SeekableFileHandler | None,
+        truncate_handler: TruncateFileHandler | None,
+        sync_handler: SyncHandler | None,
+        append: bool,
     ) -> None:
         super().__init__()
+        self._path = path
+        self._capabilities = capabilities
+        self._read_handler = read_handler
+        self._write_handler = write_handler
+        self._seek_handler = seek_handler
+        self._truncate_handler = truncate_handler
+        self._sync_handler = sync_handler
         self._append = append
-        self._cursor = Cursor(owner=owner)
-        self._readable = readable
-        self._seekable = seekable
-        self._sync = sync
-        self._writable = writable
+        self._released = False
+
+    def readable(self) -> bool:
+        return self._read_handler is not None
+
+    def writable(self) -> bool:
+        return self._write_handler is not None
+
+    def seekable(self) -> bool:
+        return self._seek_handler is not None
+
+    def readinto(self, b: Buffer) -> int:
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if self._read_handler is None:
+            raise io.UnsupportedOperation('not readable')
+        return self._read_handler.readinto(b)
+
+    def write(self, b: Buffer) -> int:
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if self._write_handler is None:
+            raise io.UnsupportedOperation('not writable')
+        if self._append:
+            return self._write_handler.append(b)
+        return self._write_handler.write(b)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if self._seek_handler is None:
+            raise io.UnsupportedOperation('not seekable')
+        return self._seek_handler.seek(offset, whence)
+
+    def tell(self) -> int:
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if self._seek_handler is None:
+            raise io.UnsupportedOperation('not seekable')
+        return self._seek_handler.tell()
+
+    def truncate(self, size: int | None = None) -> int:
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if self._truncate_handler is None:
+            raise io.UnsupportedOperation('not truncatable')
+        if size is None:
+            if self._seek_handler is None:
+                raise io.UnsupportedOperation('not seekable')
+            size = self._seek_handler.tell()
+        self._truncate_handler.truncate(size)
+        return size
 
     def flush(self) -> None:
-        self._checkClosed()
-        if self._sync is not None:
-            self._sync.sync()
+        if self.closed:
+            raise ValueError('I/O operation on closed file')
+        if self._sync_handler is not None:
+            self._sync_handler.sync()
 
     def close(self) -> None:
         if self.closed:
@@ -106,109 +214,73 @@ class FileHandle(io.RawIOBase):
         try:
             super().close()
         finally:
-            for capability in (self._readable, self._writable, self._seekable, self._sync):
-                if capability is not None:
-                    capability.close()
+            self._release()
 
-    def readable(self) -> bool:
-        return self._readable is not None
-
-    def writable(self) -> bool:
-        return self._writable is not None
-
-    def seekable(self) -> bool:
-        return self._seekable is not None
-
-    def tell(self) -> int:
-        self._checkClosed()
-        return self._cursor.position
-
-    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        self._checkClosed()
-        if self._seekable is None:
-            raise io.UnsupportedOperation('句柄不支持定位')
-        return self._seekable.seek(self._cursor, offset, whence)
-
-    def readinto(self, buffer: Buffer) -> int:
-        self._checkClosed()
-        if self._readable is None:
-            raise io.UnsupportedOperation('句柄不可读')
-        return self._readable.readinto(self._cursor, buffer)
-
-    def write(self, buffer: Buffer) -> int:
-        self._checkClosed()
-        if self._writable is None:
-            raise io.UnsupportedOperation('句柄不可写')
-        data = bytes(buffer)
-        if self._append:
-            return self._writable.append(self._cursor, data)
-        return self._writable.write(self._cursor, data)
-
-
-def _ensure_file(file_system: FileSystem, path: StandardPath, *, exclusive: bool) -> None:
-    directory = file_system.acquire_capability(path.parent, WritableDirectoryCapability)
-    try:
-        directory.create(path.name, b'')
-    except InfFsAlreadyExistsError:
-        if exclusive:
-            raise
-    finally:
-        directory.close()
-
-
-def _require[TCapability: Capability](
-    file_system: FileSystem,
-    path: StandardPath,
-    capability: type[TCapability],
-    action: str,
-) -> TCapability:
-    try:
-        return file_system.acquire_capability(path, capability)
-    except InfFsUnsupportedOperationError as exc:
-        raise InfFsUnsupportedOperationError(f'后端不支持{action}能力', path=path) from exc
-
-
-def _optional[TCapability: Capability](
-    file_system: FileSystem,
-    path: StandardPath,
-    capability: type[TCapability],
-) -> TCapability | None:
-    try:
-        return file_system.acquire_capability(path, capability)
-    except InfFsUnsupportedOperationError:
-        return None
+    def _release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        pending: BaseException | None = None
+        for capability_object in reversed(self._capabilities):
+            try:
+                _exit_capability(capability_object, None, None, None)
+            except BaseException as exc:
+                if pending is None:
+                    pending = exc
+        self._capabilities.clear()
+        if pending is not None:
+            raise pending
 
 
 def openfs(file_system: FileSystem, path: StandardPath, mode: OpenMode = OpenMode.READ) -> FileHandle:
-    """打开 ``path``，返回标准 ``io.RawIOBase`` 句柄。
-
-    - ``CREATE``：经父目录写能力创建；``EXCLUSIVE`` 要求目标不存在；
-    - ``TRUNCATE``：打开后截断为 0，需要 ``TruncateFileCapability``；
-    - ``APPEND``：由写能力的 ``append`` 提供，写入永远落在文件尾；
-    - 读、写、截断按正交能力获取；定位能力（``SeekableFileCapability``）
-      以可选方式获取，缺失即不可 ``seek``（流式后端）。
-    """
+    """按 ``mode`` 获取能力并返回适配后的 ``FileHandle``。"""
     validate_open_mode(mode)
-    if mode & OpenMode.CREATE:
-        _ensure_file(file_system, path, exclusive=bool(mode & OpenMode.EXCLUSIVE))
-    readable = _require(file_system, path, ReadableFileCapability, '读') if mode & OpenMode.READ else None
-    writable = _require(file_system, path, WritableFileCapability, '写') if mode & OpenMode.WRITE else None
-    if mode & OpenMode.TRUNCATE:
-        truncate = _require(file_system, path, TruncateFileCapability, '截断')
-        try:
-            truncate.truncate(0)
-        finally:
-            truncate.close()
-    seekable = _optional(file_system, path, SeekableFileCapability)
-    sync = _optional(file_system, path, SyncCapability)
-    anchor = readable if readable is not None else writable if writable is not None else seekable
-    if anchor is None:
-        raise InfFsUnsupportedOperationError('缺少基础能力', path=path)
+    resolved = file_system.resolve(path)
+    if isinstance(resolved, Absent):
+        if not mode & OpenMode.CREATE:
+            raise resolved.error
+        _create_empty(file_system, path)
+        resolved = file_system.resolve(path)
+        if isinstance(resolved, Absent):
+            raise resolved.error
+    elif mode & OpenMode.CREATE and mode & OpenMode.EXCLUSIVE:
+        raise InfFsAlreadyExistsError('目标路径已存在', path=path)
+    file = resolved
+    entered: list[Capability] = []
+    read_handler: ReadableFileHandler | None = None
+    write_handler: WritableFileHandler | None = None
+    seek_handler: SeekableFileHandler | None = None
+    truncate_handler: TruncateFileHandler | None = None
+    sync_handler: SyncHandler | None = None
+    try:
+        if mode & OpenMode.TRUNCATE:
+            truncate_capability = _require(file, TruncateFileCapability, path)
+            truncate_handler = cast(TruncateFileHandler, _enter(truncate_capability, entered))
+            truncate_handler.truncate(0)
+        if mode & OpenMode.READ:
+            readable_capability = _require(file, ReadableFileCapability, path)
+            read_handler = cast(ReadableFileHandler, _enter(readable_capability, entered))
+        if mode & OpenMode.WRITE:
+            writable_capability = _require(file, WritableFileCapability, path)
+            write_handler = cast(WritableFileHandler, _enter(writable_capability, entered))
+        seek_capability = _optional(file, SeekableFileCapability)
+        if seek_capability is not None:
+            seek_handler = cast(SeekableFileHandler, _enter(seek_capability, entered))
+        if mode & OpenMode.WRITE:
+            sync_capability = _optional(file, SyncCapability)
+            if sync_capability is not None:
+                sync_handler = cast(SyncHandler, _enter(sync_capability, entered))
+    except BaseException:
+        for capability_object in reversed(entered):
+            _exit_capability(capability_object, None, None, None)
+        raise
     return FileHandle(
-        owner=anchor.owner,
-        readable=readable,
-        writable=writable,
-        seekable=seekable,
-        sync=sync,
+        path=path,
+        capabilities=entered,
+        read_handler=read_handler,
+        write_handler=write_handler,
+        seek_handler=seek_handler,
+        truncate_handler=truncate_handler,
+        sync_handler=sync_handler,
         append=bool(mode & OpenMode.APPEND),
     )

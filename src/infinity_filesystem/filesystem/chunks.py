@@ -1,39 +1,43 @@
-"""文件能力的流式助手：便利形态建立在 ``readinto`` / ``write`` 原语之上。"""
+"""流式助手：基于 buffer 原语读写到底。"""
 
 from __future__ import annotations
 
 from collections.abc import Buffer, Iterable, Iterator
 
-from .capabilities import Cursor, ReadableFileCapability, WritableFileCapability
+from .capabilities import ReadableFileHandler, WritableFileHandler
 
 __all__ = ['read_all', 'read_chunks', 'write_all']
 
+DEFAULT_CHUNK_SIZE = 64 * 1024
 
-def read_chunks(
-    readable: ReadableFileCapability,
-    cursor: Cursor,
-    *,
-    size: int = 64 * 1024,
-) -> Iterator[bytes]:
-    """惰性地从游标当前位置读到 EOF，每次产出不超过 ``size`` 字节。"""
-    if size <= 0:
-        raise ValueError('chunk size 必须为正')
+
+def read_all(handler: ReadableFileHandler) -> bytes:
+    """从当前 ``pos`` 读到 EOF。"""
+    buffer = bytearray(DEFAULT_CHUNK_SIZE)
+    chunks: list[bytes] = []
     while True:
-        buffer = bytearray(size)
-        count = readable.readinto(cursor, buffer)
+        count = handler.readinto(buffer)
+        if count == 0:
+            break
+        chunks.append(bytes(memoryview(buffer)[:count]))
+    return b''.join(chunks)
+
+
+def read_chunks(handler: ReadableFileHandler, size: int = DEFAULT_CHUNK_SIZE) -> Iterator[bytes]:
+    """按 ``size`` 字节分块读取，直到 EOF；``size`` 必须为正数。"""
+    if size <= 0:
+        raise ValueError('chunk size 必须为正数')
+    buffer = bytearray(size)
+    while True:
+        count = handler.readinto(buffer)
         if count == 0:
             return
-        yield bytes(buffer[:count])
+        yield bytes(memoryview(buffer)[:count])
 
 
-def read_all(readable: ReadableFileCapability, cursor: Cursor, *, size: int = 64 * 1024) -> bytes:
-    """从游标当前位置读到 EOF，返回完整内容。"""
-    return b''.join(read_chunks(readable, cursor, size=size))
-
-
-def write_all(writable: WritableFileCapability, cursor: Cursor, chunks: Iterable[Buffer]) -> int:
-    """依次写入所有分块，返回总字节数。"""
+def write_all(handler: WritableFileHandler, chunks: Iterable[Buffer]) -> int:
+    """顺序写入全部 chunk，返回写入总字节数。"""
     total = 0
     for chunk in chunks:
-        total += writable.write(cursor, chunk)
+        total += handler.write(chunk)
     return total

@@ -16,7 +16,7 @@ jobs:
         uses: astral-sh/setup-uv@v5
 
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install 3.15
 
       - name: Install dev dependencies
         run: uv sync --group dev
@@ -32,7 +32,7 @@ jobs:
       matrix:
         # windows 实测跨平台路径语义（PureWindowsPath / posix_to_native）
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ["3.15"]
 
     steps:
       - uses: actions/checkout@v4

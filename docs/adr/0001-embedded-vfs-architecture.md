@@ -214,7 +214,7 @@ vfs.iterdir(StandardPath('/src'))  # vendor
 ### 只读语义
 
 - `mount(..., readonly=True)` 在挂载表层拦截全部写方法，抛 `InfFsReadOnlyError`；
-- 后端本身只实现 `ReadableFileSystem` 时，写操作抛 `InfFsUnsupportedOperationError`；
+- 后端本身只实现 `ReadableFileSystem` 时，写操作抛 `InfFsUnsupportedCapabilityError`；
 - 两者优先级：先判定挂载只读，再判定后端能力。
 
 ## 5. 异常模型
@@ -259,7 +259,7 @@ class InfFsNotADirectoryError(InfFsError): ...  # 路径分量不是目录
 class InfFsIsADirectoryError(InfFsError): ...  # 目标是目录
 
 
-class InfFsUnsupportedOperationError(InfFsError): ...  # 后端不支持
+class InfFsUnsupportedCapabilityError(InfFsError): ...  # 后端不支持
 ```
 
 约定：

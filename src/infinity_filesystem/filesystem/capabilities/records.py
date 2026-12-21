@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-__all__ = ['ClockKind', 'Cursor', 'FileInfo', 'FileKind', 'MtimeInfo']
+__all__ = ['ClockKind', 'FileInfo', 'FileKind', 'MtimeInfo']
 
 
 class ClockKind(StrEnum):
@@ -20,19 +20,6 @@ class FileKind(StrEnum):
     FILE = 'file'
     DIRECTORY = 'directory'
     OTHER = 'other'
-
-
-@dataclass
-class Cursor:
-    """打开对象的读写位置（对齐 ``struct file`` 的 ``f_pos``）。
-
-    ``owner`` 是能力所属对象的标识（后端节点的引用）；能力实现应以 ``is``
-    校验，防止把 A 对象的游标喂给 B 对象。``owner`` 为 ``None`` 时不做校验，
-    仅供受信任的调用方使用。
-    """
-
-    owner: object | None = None
-    position: int = 0
 
 
 @dataclass(frozen=True)

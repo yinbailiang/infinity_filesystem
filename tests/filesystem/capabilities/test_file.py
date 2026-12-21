@@ -1,93 +1,227 @@
-"""文件内容能力：共享 Cursor 与 owner 校验的字段行为。"""
+"""文件内容能力：接口声明、处理器协议与元数据语义。"""
 
 from __future__ import annotations
 
+import inspect
 import io
 from collections.abc import Buffer
+from inspect import Traceback
+from typing import TypeForm
 
+from infinity_filesystem.filesystem import Unknown, Unsupported
 from infinity_filesystem.filesystem.capabilities import (
-    Cursor,
     ReadableFileCapability,
+    ReadableFileHandler,
     SeekableFileCapability,
+    SeekableFileHandler,
     TruncateFileCapability,
+    TruncateFileHandler,
     WritableFileCapability,
+    WritableFileHandler,
 )
+from infinity_filesystem.filesystem.protocol import Capability
 
 
-def test_readable_file_fills_buffer_and_advances_cursor() -> None:
-    owner = object()
+class FakeFile:
+    """能力 root 的最小 file 形状：携带可变 ``f_pos``。"""
 
-    def readinto(cursor: Cursor, buffer: Buffer) -> int:
+    f_pos: int = 0
+
+    def probe[CapabilityType: Capability](
+        self, capability: TypeForm[CapabilityType]
+    ) -> CapabilityType | Unsupported | Unknown:
+        return Unknown
+
+
+class RecordingHandler:
+    """同时满足四类文件处理器协议并记录调用。"""
+
+    def __init__(self, root: FakeFile) -> None:
+        self.root = root
+        self.opened = 0
+        self.closed = 0
+        self.calls: list[tuple[object, ...]] = []
+        self.data = bytearray(b'hello')
+
+    def open(self) -> None:
+        self.opened += 1
+
+    def close(self) -> None:
+        self.closed += 1
+
+    def readinto(self, buffer: Buffer) -> int:
         view = memoryview(buffer).cast('B')
-        count = min(len(view), 5 - cursor.position)
+        start = self.root.f_pos
+        count = min(len(view), len(self.data) - start)
         if count <= 0:
             return 0
-        view[:count] = b'hello'[cursor.position : cursor.position + count]
-        cursor.position += count
+        view[:count] = self.data[start : start + count]
+        self.root.f_pos = start + count
+        self.calls.append(('readinto', count))
         return count
 
-    capability = ReadableFileCapability(owner=owner, readinto=readinto)
-    cursor = Cursor(owner=owner)
-    buffer = bytearray(2)
+    def write(self, data: Buffer) -> int:
+        payload = bytes(data)
+        start = self.root.f_pos
+        end = start + len(payload)
+        if end > len(self.data):
+            self.data.extend(b'\x00' * (end - len(self.data)))
+        self.data[start:end] = payload
+        self.root.f_pos = end
+        self.calls.append(('write', payload))
+        return len(payload)
+
+    def append(self, data: Buffer) -> int:
+        payload = bytes(data)
+        self.data.extend(payload)
+        self.root.f_pos = len(self.data)
+        self.calls.append(('append', payload))
+        return len(payload)
+
+    def seek(self, offset: int, whence: int) -> int:
+        if whence == io.SEEK_SET:
+            position = offset
+        elif whence == io.SEEK_CUR:
+            position = self.root.f_pos + offset
+        else:
+            position = len(self.data) + offset
+        if position < 0:
+            raise ValueError('负的定位偏移')
+        self.root.f_pos = position
+        self.calls.append(('seek', offset, whence))
+        return position
+
+    def tell(self) -> int:
+        return self.root.f_pos
+
+    def truncate(self, size: int) -> None:
+        if size < 0:
+            raise ValueError('截断大小不能为负')
+        if size < len(self.data):
+            del self.data[size:]
+        else:
+            self.data.extend(b'\x00' * (size - len(self.data)))
+        self.calls.append(('truncate', size))
+
+
+class _ConcreteFileCapability:
+    """后端实现共享的 root / pos 与生命周期。"""
+
+    def __init__(self, handler: RecordingHandler, root: FakeFile) -> None:
+        self._handler = handler
+        self._root = root
+
+    @property
+    def root(self) -> FakeFile:
+        return self._root
+
+    @property
+    def pos(self) -> int:
+        return self._root.f_pos
+
+    def __enter__(self) -> RecordingHandler:
+        self._handler.open()
+        return self._handler
+
+    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+        self._handler.close()
+
+
+class ConcreteReadableFile(_ConcreteFileCapability, ReadableFileCapability):
+    pass
+
+
+class ConcreteWritableFile(_ConcreteFileCapability, WritableFileCapability):
+    pass
+
+
+class ConcreteSeekableFile(_ConcreteFileCapability, SeekableFileCapability):
+    pass
+
+
+class ConcreteTruncateFile(_ConcreteFileCapability, TruncateFileCapability):
+    pass
+
+
+def test_readable_file_delegates_to_handler() -> None:
+    root = FakeFile()
+    handler = RecordingHandler(root)
+    capability = ConcreteReadableFile(handler, root)
     assert capability.kind == 'readable-file'
-    assert capability.owner is owner
-    assert capability.readinto(cursor, buffer) == 2
-    assert bytes(buffer) == b'he'
-    assert cursor.position == 2
+    assert capability.root is root
+    assert capability.pos == 0
+    with capability as readable:
+        assert readable is handler
+        buffer = bytearray(2)
+        assert readable.readinto(buffer) == 2
+        assert bytes(buffer) == b'he'
+    assert root.f_pos == 2
+    assert capability.pos == 2
+    assert handler.opened == 1
+    assert handler.closed == 1
 
 
 def test_writable_file_is_orthogonal_with_write_and_append() -> None:
-    owner = object()
-    written: list[tuple[int, bytes]] = []
-    appended: list[bytes] = []
-
-    def write(cursor: Cursor, data: Buffer) -> int:
-        payload = bytes(data)
-        written.append((cursor.position, payload))
-        cursor.position += len(payload)
-        return len(payload)
-
-    def append(cursor: Cursor, data: Buffer) -> int:
-        payload = bytes(data)
-        appended.append(payload)
-        cursor.position = 100
-        return len(payload)
-
-    capability = WritableFileCapability(owner=owner, write=write, append=append)
-    cursor = Cursor(owner=owner, position=2)
+    root = FakeFile()
+    root.f_pos = 2
+    handler = RecordingHandler(root)
+    capability = ConcreteWritableFile(handler, root)
     assert capability.kind == 'writable-file'
     assert not isinstance(capability, ReadableFileCapability)
-    assert capability.write(cursor, b'xx') == 2
-    assert cursor.position == 4
-    assert capability.append(cursor, b'!') == 1
-    assert cursor.position == 100
-    assert written == [(2, b'xx')]
-    assert appended == [b'!']
+    with capability as writable:
+        assert writable.write(b'XX') == 2
+        assert writable.append(b'!') == 1
+    assert bytes(handler.data) == b'heXXo!'
+    assert root.f_pos == 6
+    assert capability.pos == 6
+    assert handler.calls == [('write', b'XX'), ('append', b'!')]
 
 
-def test_seekable_delegates_with_cursor() -> None:
-    owner = object()
-    calls: list[tuple[int, int]] = []
-
-    def seek(cursor: Cursor, offset: int, whence: int) -> int:
-        calls.append((offset, whence))
-        cursor.position = 7
-        return 7
-
-    capability = SeekableFileCapability(owner=owner, seek=seek, tell=lambda cursor: cursor.position)
-    cursor = Cursor(owner=owner, position=5)
-    assert capability.kind == 'seekable-file'
-    assert capability.tell(cursor) == 5
-    assert capability.seek(cursor, 2, io.SEEK_SET) == 7
-    assert capability.tell(cursor) == 7
-    assert calls == [(2, io.SEEK_SET)]
+def test_seekable_delegates_via_root_file() -> None:
+    root = FakeFile()
+    root.f_pos = 5
+    handler = RecordingHandler(root)
+    capability = ConcreteSeekableFile(handler, root)
+    with capability as seekable:
+        assert capability.kind == 'seekable-file'
+        assert seekable.tell() == 5
+        assert seekable.seek(2, io.SEEK_SET) == 2
+    assert root.f_pos == 2
+    assert capability.pos == 2
+    assert handler.calls == [('seek', 2, io.SEEK_SET)]
 
 
 def test_truncate_passes_size_through() -> None:
-    sizes: list[int] = []
+    root = FakeFile()
+    handler = RecordingHandler(root)
+    capability = ConcreteTruncateFile(handler, root)
+    with capability as truncate:
+        assert capability.kind == 'truncate-file'
+        truncate.truncate(0)
+        truncate.truncate(3)
+    assert handler.calls == [('truncate', 0), ('truncate', 3)]
+    assert bytes(handler.data) == b'\x00\x00\x00'
 
-    capability = TruncateFileCapability(truncate=sizes.append)
-    assert capability.kind == 'truncate-file'
-    capability.truncate(0)
-    capability.truncate(3)
-    assert sizes == [0, 3]
+
+def test_handler_protocols_are_runtime_checkable() -> None:
+    handler = RecordingHandler(FakeFile())
+    assert isinstance(handler, ReadableFileHandler)
+    assert isinstance(handler, WritableFileHandler)
+    assert isinstance(handler, SeekableFileHandler)
+    assert isinstance(handler, TruncateFileHandler)
+    assert not isinstance(object(), ReadableFileHandler)
+
+
+def test_capability_interfaces_are_abstract_and_orthogonal() -> None:
+    interfaces = (
+        ReadableFileCapability,
+        WritableFileCapability,
+        SeekableFileCapability,
+        TruncateFileCapability,
+    )
+    assert all(inspect.isabstract(interface) for interface in interfaces)
+    assert not issubclass(WritableFileCapability, ReadableFileCapability)
+    assert Capability.get_capability('readable-file') is ReadableFileCapability
+    assert Capability.get_capability('writable-file') is WritableFileCapability
+    assert Capability.get_capability('seekable-file') is SeekableFileCapability
+    assert Capability.get_capability('truncate-file') is TruncateFileCapability

@@ -3,24 +3,37 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Buffer
+from collections.abc import Buffer, Generator
+from contextlib import contextmanager
+from inspect import Traceback
+from typing import TypeForm, cast
 
 import pytest
 
-from infinity_filesystem import InfFsAlreadyExistsError, InfFsUnsupportedOperationError, StandardPath
+from infinity_filesystem import (
+    InfFsAlreadyExistsError,
+    InfFsUnknownCapabilityError,
+    InfFsUnsupportedCapabilityError,
+    StandardPath,
+)
 from infinity_filesystem.filesystem import (
-    FileSystemMixin,
+    Capability,
+    File,
     OpenMode,
-    capability,
+    Resolved,
+    Unknown,
+    Unsupported,
+    acquire,
     openfs,
     read_all,
     validate_open_mode,
 )
 from infinity_filesystem.filesystem.backend import MemoryFileSystem
 from infinity_filesystem.filesystem.capabilities import (
-    Cursor,
     ReadableFileCapability,
+    ReadableFileHandler,
     StatCapability,
+    StatHandler,
     WritableDirectoryCapability,
 )
 
@@ -31,8 +44,24 @@ NEW = StandardPath('/new.infd')
 
 def make_fs() -> MemoryFileSystem:
     fs = MemoryFileSystem()
-    fs.acquire_capability(ROOT, WritableDirectoryCapability).create('a.infd', b'hello')
+    (capability_object,) = acquire[WritableDirectoryCapability](fs, ROOT)
+    with capability_object as root:
+        root.create('a.infd', b'hello')
     return fs
+
+
+@contextmanager
+def stat_of(fs: MemoryFileSystem, path: StandardPath) -> Generator[StatHandler, None, None]:
+    (capability_object,) = acquire[StatCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def readable_file(fs: MemoryFileSystem, path: StandardPath) -> Generator[ReadableFileHandler, None, None]:
+    (capability_object,) = acquire[ReadableFileCapability](fs, path)
+    with capability_object as handler:
+        yield handler
 
 
 def test_openfs_reads_via_raw_io() -> None:
@@ -74,10 +103,12 @@ def test_openfs_write_truncate_creates_and_truncates() -> None:
     fs = MemoryFileSystem()
     with openfs(fs, NEW, OpenMode.WRITE_TRUNCATE) as handle:
         assert handle.write(b'abc') == 3
-    assert fs.acquire_capability(NEW, StatCapability).stat().size == 3
+    with stat_of(fs, NEW) as stat:
+        assert stat.stat().size == 3
     with openfs(fs, NEW, OpenMode.WRITE_TRUNCATE):
         pass
-    assert fs.acquire_capability(NEW, StatCapability).stat().size == 0
+    with stat_of(fs, NEW) as stat:
+        assert stat.stat().size == 0
 
 
 def test_openfs_exclusive_create_rejects_existing() -> None:
@@ -90,11 +121,12 @@ def test_openfs_append_writes_at_end() -> None:
     fs = make_fs()
     with openfs(fs, PATH, OpenMode.WRITE | OpenMode.APPEND) as handle:
         assert handle.write(b' world') == 6
-    assert read_all(fs.acquire_capability(PATH, ReadableFileCapability), Cursor()) == b'hello world'
+    with readable_file(fs, PATH) as readable:
+        assert read_all(readable) == b'hello world'
 
 
 def test_openfs_rejects_directories() -> None:
-    with pytest.raises(InfFsUnsupportedOperationError):
+    with pytest.raises(InfFsUnsupportedCapabilityError):
         openfs(MemoryFileSystem(), ROOT)
 
 
@@ -103,22 +135,61 @@ def test_openfs_flush_is_safe() -> None:
         handle.flush()
 
 
-class MinimalFileSystem(FileSystemMixin):
+class InMemoryReadHandler:
+    def __init__(self, root: _MinimalInode, data: bytes) -> None:
+        self._root = root
+        self._data = data
+
+    def readinto(self, buffer: Buffer) -> int:
+        view = memoryview(buffer).cast('B')
+        start = self._root.f_pos
+        count = min(len(view), len(self._data) - start)
+        if count <= 0:
+            return 0
+        view[:count] = self._data[start : start + count]
+        self._root.f_pos = start + count
+        return count
+
+    def close(self) -> None:
+        return None
+
+
+class InMemoryReadCapability(ReadableFileCapability):
+    def __init__(self, root: _MinimalInode, data: bytes) -> None:
+        self._root = root
+        self._data = data
+
+    @property
+    def root(self) -> File:
+        return self._root
+
+    @property
+    def pos(self) -> int:
+        return self._root.f_pos
+
+    def __enter__(self) -> ReadableFileHandler:
+        return InMemoryReadHandler(self._root, self._data)
+
+    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+        return None
+
+
+class _MinimalInode:
+    f_pos: int = 0
+
+    def probe[CapabilityType: Capability](
+        self, capability: TypeForm[CapabilityType]
+    ) -> CapabilityType | Unsupported | Unknown:
+        if cast(type[Capability], capability) is ReadableFileCapability:
+            return cast(CapabilityType, InMemoryReadCapability(self, b'hello'))
+        return Unknown
+
+
+class MinimalFileSystem:
     """只提供读能力的后端。"""
 
-    @capability
-    def _readable_file(self, path: StandardPath) -> ReadableFileCapability:
-        def readinto(cursor: Cursor, buffer: Buffer) -> int:
-            data = b'hello'
-            view = memoryview(buffer).cast('B')
-            count = min(len(view), len(data) - cursor.position)
-            if count <= 0:
-                return 0
-            view[:count] = data[cursor.position : cursor.position + count]
-            cursor.position += count
-            return count
-
-        return ReadableFileCapability(owner=object(), readinto=readinto)
+    def resolve(self, path: StandardPath) -> Resolved:
+        return _MinimalInode()
 
 
 def test_openfs_reads_without_seek_capability() -> None:
@@ -133,7 +204,7 @@ def test_openfs_reads_without_seek_capability() -> None:
 
 
 def test_openfs_requires_writable_capability_when_requested() -> None:
-    with pytest.raises(InfFsUnsupportedOperationError):
+    with pytest.raises(InfFsUnknownCapabilityError):
         openfs(MinimalFileSystem(), PATH, OpenMode.READ_WRITE)
 
 

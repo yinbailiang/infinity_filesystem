@@ -1,23 +1,31 @@
-"""目录能力：读（枚举）与写（变更）正交；字段即 API。
+"""目录能力：不透明句柄 + 处理器协议，读（枚举）与写（变更）正交。
 
-可写不等于可枚举：POSIX 允许 ``0333`` 的 write+search 目录（只能按已知名字
-访问），对象存储前缀也常见「按 key 增删可用、LIST 不支持或昂贵」——这类目录
-只注册 :class:`WritableDirectoryCapability`，无需实现枚举。完全访问用
-``acquire[ReadableDirectoryCapability, WritableDirectoryCapability]`` 组合。
+句柄携带元数据（``names`` / ``create_exclusive``），操作在处理器协议上：
 
-目录被 ``rmdir`` 摘除后，其能力的所有操作返回 :class:`InfFsNotFoundError`
-（对齐 POSIX：删除目录后经其 fd 做 ``openat`` 得到 ENOENT）；已打开的文件
-内容能力则按 fd→inode 语义继续工作。
+- ``ReadableDirectoryHandler.entries()``
+- ``WritableDirectoryHandler.create / replace / unlink / mkdir / rmdir / rename``
+
+可写不等于可枚举；只注册需要的处理器协议即可。能力类只声明接口与元数据，
+具体实现由后端提供。
 """
 
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from abc import abstractmethod
+from collections.abc import Iterator
+from dataclasses import dataclass
+from inspect import Traceback
+from typing import ClassVar, Protocol, runtime_checkable
 
-from ..protocol import Capability
-from .names import POSIX_NAMES, NameSemantics
+from ..protocol import Capability, CapabilityHandler
+from .names import NameSemantics
 from .records import FileKind
 
-__all__ = ['DirectoryEntry', 'ReadableDirectoryCapability', 'WritableDirectoryCapability']
+__all__ = [
+    'DirectoryEntry',
+    'ReadableDirectoryCapability',
+    'ReadableDirectoryHandler',
+    'WritableDirectoryCapability',
+    'WritableDirectoryHandler',
+]
 
 
 @dataclass(frozen=True)
@@ -28,32 +36,61 @@ class DirectoryEntry:
     kind: FileKind
 
 
-@dataclass(frozen=True, kw_only=True)
+@runtime_checkable
+class ReadableDirectoryHandler(CapabilityHandler, Protocol):
+    """目录枚举处理器；``entries()`` 返回枚举时快照的迭代器。"""
+
+    def entries(self) -> Iterator[DirectoryEntry]: ...
+
+
 class ReadableDirectoryCapability(Capability):
-    """绑定目录路径的读能力；``entries()`` 返回枚举时快照的迭代器。"""
+    """目录读能力；元数据：``names``。"""
 
-    kind: str = 'readable-directory'
-    names: NameSemantics = POSIX_NAMES
-    entries: Callable[[], Iterator[DirectoryEntry]] = field(repr=False)
+    kind: ClassVar[str] = 'readable-directory'
+
+    @property
+    @abstractmethod
+    def names(self) -> NameSemantics: ...
+
+    @abstractmethod
+    def __enter__(self) -> ReadableDirectoryHandler: ...
+
+    @abstractmethod
+    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
 
 
-@dataclass(frozen=True, kw_only=True)
+@runtime_checkable
+class WritableDirectoryHandler(CapabilityHandler, Protocol):
+    """目录变更处理器；方法签名见能力文档。"""
+
+    def create(self, name: str, data: bytes) -> None: ...
+
+    def replace(self, name: str, data: bytes) -> None: ...
+
+    def unlink(self, name: str) -> None: ...
+
+    def mkdir(self, name: str) -> None: ...
+
+    def rmdir(self, name: str) -> None: ...
+
+    def rename(self, old: str, new: str) -> None: ...
+
+
 class WritableDirectoryCapability(Capability):
-    """绑定目录路径的写能力；与读能力正交，不要求可枚举。
+    """目录写能力；元数据：``names`` / ``create_exclusive``。"""
 
-    - ``create(name, data)``：排他创建文件，已存在抛 ``InfFsAlreadyExistsError``；
-    - ``replace(name, data)``：原子替换文件内容（不经过「删了再建」的可见窗口）；
-    - ``unlink(name)`` / ``mkdir(name)`` / ``rmdir(name)`` / ``rename(old, new)``；
-    - ``names`` 给出条目名的等价与合法性语义；``create_exclusive`` 报告
-      排他创建是否原子。
-    """
+    kind: ClassVar[str] = 'writable-directory'
 
-    kind: str = 'writable-directory'
-    names: NameSemantics = POSIX_NAMES
-    create_exclusive: bool = False
-    create: Callable[[str, bytes], None] = field(repr=False)
-    replace: Callable[[str, bytes], None] = field(repr=False)
-    unlink: Callable[[str], None] = field(repr=False)
-    mkdir: Callable[[str], None] = field(repr=False)
-    rmdir: Callable[[str], None] = field(repr=False)
-    rename: Callable[[str, str], None] = field(repr=False)
+    @property
+    @abstractmethod
+    def names(self) -> NameSemantics: ...
+
+    @property
+    @abstractmethod
+    def create_exclusive(self) -> bool: ...
+
+    @abstractmethod
+    def __enter__(self) -> WritableDirectoryHandler: ...
+
+    @abstractmethod
+    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...

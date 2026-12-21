@@ -12,7 +12,9 @@ from __future__ import annotations
 from . import filesystem
 from .environment import host_case_sensitive, host_names, is_windows
 from .errors import (
+    InfFsAccessError,
     InfFsAlreadyExistsError,
+    InfFsCapabilityError,
     InfFsDirectoryNotEmptyError,
     InfFsError,
     InfFsInvalidPathError,
@@ -22,16 +24,20 @@ from .errors import (
     InfFsMountNotFoundError,
     InfFsNotADirectoryError,
     InfFsNotFoundError,
+    InfFsPathError,
     InfFsPathEscapeError,
     InfFsPermissionError,
     InfFsReadOnlyError,
-    InfFsUnsupportedOperationError,
+    InfFsUnknownCapabilityError,
+    InfFsUnsupportedCapabilityError,
 )
 from .path import AnyPath, StandardPath, is_valid_posix_path, native_to_posix, posix_to_native
 
 __all__ = [
     'AnyPath',
+    'InfFsAccessError',
     'InfFsAlreadyExistsError',
+    'InfFsCapabilityError',
     'InfFsDirectoryNotEmptyError',
     'InfFsError',
     'InfFsIOError',
@@ -41,10 +47,12 @@ __all__ = [
     'InfFsMountNotFoundError',
     'InfFsNotADirectoryError',
     'InfFsNotFoundError',
+    'InfFsPathError',
     'InfFsPathEscapeError',
     'InfFsPermissionError',
     'InfFsReadOnlyError',
-    'InfFsUnsupportedOperationError',
+    'InfFsUnknownCapabilityError',
+    'InfFsUnsupportedCapabilityError',
     'StandardPath',
     'filesystem',
     'host_case_sensitive',

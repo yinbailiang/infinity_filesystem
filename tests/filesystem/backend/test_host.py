@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -15,26 +17,35 @@ from infinity_filesystem import (
     InfFsNotFoundError,
     InfFsPathEscapeError,
     InfFsPermissionError,
-    InfFsUnsupportedOperationError,
+    InfFsUnsupportedCapabilityError,
     StandardPath,
 )
-from infinity_filesystem.filesystem import Unsupported, acquire, read_all, walk
+from infinity_filesystem.filesystem import Absent, Unsupported, acquire, read_all, walk
 from infinity_filesystem.filesystem.backend import HostDirectory
 from infinity_filesystem.filesystem.capabilities import (
     AclReadCapability,
     AclWriteCapability,
-    Cursor,
     FileKind,
     PosixModeReadCapability,
+    PosixModeReadHandler,
     PosixModeWriteCapability,
+    PosixModeWriteHandler,
     ReadableDirectoryCapability,
+    ReadableDirectoryHandler,
     ReadableFileCapability,
+    ReadableFileHandler,
     SeekableFileCapability,
+    SeekableFileHandler,
     StatCapability,
+    StatHandler,
     SyncCapability,
+    SyncHandler,
     TruncateFileCapability,
+    TruncateFileHandler,
     WritableDirectoryCapability,
+    WritableDirectoryHandler,
     WritableFileCapability,
+    WritableFileHandler,
 )
 
 ROOT = StandardPath('/')
@@ -45,22 +56,98 @@ def make_fs(tmp_path: Path) -> HostDirectory:
     return HostDirectory(tmp_path)
 
 
+@contextmanager
+def readable_file(fs: HostDirectory, path: StandardPath = FILE) -> Generator[ReadableFileHandler, None, None]:
+    (capability_object,) = acquire[ReadableFileCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def writable_file(fs: HostDirectory, path: StandardPath = FILE) -> Generator[WritableFileHandler, None, None]:
+    (capability_object,) = acquire[WritableFileCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def seekable_file(fs: HostDirectory, path: StandardPath = FILE) -> Generator[SeekableFileHandler, None, None]:
+    (capability_object,) = acquire[SeekableFileCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def truncate_file(fs: HostDirectory, path: StandardPath = FILE) -> Generator[TruncateFileHandler, None, None]:
+    (capability_object,) = acquire[TruncateFileCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def readable_directory(fs: HostDirectory, path: StandardPath = ROOT) -> Generator[ReadableDirectoryHandler, None, None]:
+    (capability_object,) = acquire[ReadableDirectoryCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def writable_directory(fs: HostDirectory, path: StandardPath = ROOT) -> Generator[WritableDirectoryHandler, None, None]:
+    (capability_object,) = acquire[WritableDirectoryCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def stat_of(fs: HostDirectory, path: StandardPath = FILE) -> Generator[StatHandler, None, None]:
+    (capability_object,) = acquire[StatCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def sync_of(fs: HostDirectory, path: StandardPath = FILE) -> Generator[SyncHandler, None, None]:
+    (capability_object,) = acquire[SyncCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def posix_mode_read(fs: HostDirectory, path: StandardPath = FILE) -> Generator[PosixModeReadHandler, None, None]:
+    (capability_object,) = acquire[PosixModeReadCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
+@contextmanager
+def posix_mode_write(fs: HostDirectory, path: StandardPath = FILE) -> Generator[PosixModeWriteHandler, None, None]:
+    (capability_object,) = acquire[PosixModeWriteCapability](fs, path)
+    with capability_object as handler:
+        yield handler
+
+
 def create_file(fs: HostDirectory, path: StandardPath = FILE, data: bytes = b'hello') -> None:
-    fs.acquire_capability(ROOT, WritableDirectoryCapability).create(path.name, data)
+    with writable_directory(fs, path.parent) as directory:
+        directory.create(path.name, data)
 
 
 def read_file(fs: HostDirectory, path: StandardPath = FILE) -> bytes:
-    return read_all(fs.acquire_capability(path, ReadableFileCapability), Cursor())
+    with readable_file(fs, path) as handle:
+        return read_all(handle)
 
 
 def test_create_write_read_roundtrip(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
     assert read_file(fs) == b'hello'
-    writable = fs.acquire_capability(FILE, WritableFileCapability)
-    assert writable.write(Cursor(owner=writable.owner, position=1), b'EY') == 2
+    (capability_object,) = acquire[WritableFileCapability](fs, FILE)
+    capability_object.root.f_pos = 1
+    with capability_object as writable:
+        assert writable.write(b'EY') == 2
+    assert capability_object.pos == 3
     assert read_file(fs) == b'hEYlo'
-    info = fs.acquire_capability(FILE, StatCapability).stat()
+    with stat_of(fs) as stat:
+        info = stat.stat()
     assert info.kind is FileKind.FILE
     assert info.size == 5
     assert info.mtime_ns is not None
@@ -69,28 +156,32 @@ def test_create_write_read_roundtrip(tmp_path: Path) -> None:
 def test_append_and_truncate(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    writable = fs.acquire_capability(FILE, WritableFileCapability)
-    assert writable.append(Cursor(owner=writable.owner), b'!') == 1
+    (capability_object,) = acquire[WritableFileCapability](fs, FILE)
+    with capability_object as writable:
+        assert writable.append(b'!') == 1
+    assert capability_object.pos == 6
     assert read_file(fs) == b'hello!'
-    truncate = fs.acquire_capability(FILE, TruncateFileCapability)
-    truncate.truncate(2)
+    with truncate_file(fs) as truncate:
+        truncate.truncate(2)
     assert read_file(fs) == b'he'
 
 
-def test_seek_capability_positions_cursor(tmp_path: Path) -> None:
+def test_seek_capability_positions_file(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    seekable = fs.acquire_capability(FILE, SeekableFileCapability)
-    cursor = Cursor(owner=seekable.owner)
-    assert seekable.seek(cursor, -2, os.SEEK_END) == 3
-    assert cursor.position == 3
+    (capability_object,) = acquire[SeekableFileCapability](fs, FILE)
+    with capability_object as seekable:
+        assert seekable.seek(-2, os.SEEK_END) == 3
+    assert capability_object.pos == 3
 
 
 def test_iterdir_and_walk(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    fs.acquire_capability(ROOT, WritableDirectoryCapability).mkdir('sub')
-    entries = list(fs.acquire_capability(ROOT, ReadableDirectoryCapability).entries())
+    with writable_directory(fs) as root:
+        root.mkdir('sub')
+    with readable_directory(fs) as readable:
+        entries = list(readable.entries())
     assert [entry.name for entry in entries] == ['a.infd', 'sub']
     assert [entry.kind for entry in entries] == [FileKind.FILE, FileKind.DIRECTORY]
     seen = {(str(path), entry.name) for path, entry in walk(fs, ROOT)}
@@ -101,33 +192,38 @@ def test_iterdir_and_walk(tmp_path: Path) -> None:
 def test_rename_and_replace_keep_old_handles(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    old_handle = fs.acquire_capability(FILE, ReadableFileCapability)
-    root = fs.acquire_capability(ROOT, WritableDirectoryCapability)
-    root.rename('a.infd', 'b.infd')
-    assert read_file(fs, StandardPath('/b.infd')) == b'hello'
-    root.replace('b.infd', b'new!')
-    assert read_file(fs, StandardPath('/b.infd')) == b'new!'
-    assert read_all(old_handle, Cursor()) == b'hello'
+    (old_capability,) = acquire[ReadableFileCapability](fs, FILE)
+    with old_capability as old_handle:
+        with writable_directory(fs) as root:
+            root.rename('a.infd', 'b.infd')
+        assert read_file(fs, StandardPath('/b.infd')) == b'hello'
+        with writable_directory(fs) as root:
+            root.replace('b.infd', b'new!')
+        assert read_file(fs, StandardPath('/b.infd')) == b'new!'
+        assert read_all(old_handle) == b'hello'
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX mode 语义')
 def test_posix_mode_read_write_roundtrip(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    reader = fs.acquire_capability(FILE, PosixModeReadCapability)
-    assert reader.read_mode() == (tmp_path / 'a.infd').stat().st_mode & 0o7777
-    fs.acquire_capability(FILE, PosixModeWriteCapability).chmod(0o640)
-    assert (tmp_path / 'a.infd').stat().st_mode & 0o777 == 0o640
-    assert reader.read_mode() == 0o640
+    with posix_mode_read(fs) as reader:
+        assert reader.read_mode() == (tmp_path / 'a.infd').stat().st_mode & 0o7777
+        with posix_mode_write(fs) as writer:
+            writer.chmod(0o640)
+        assert (tmp_path / 'a.infd').stat().st_mode & 0o777 == 0o640
+        assert reader.read_mode() == 0o640
 
 
 def test_acl_capabilities_are_unsupported(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    assert isinstance(fs.probe_capability(FILE, AclReadCapability), Unsupported)
-    assert isinstance(fs.probe_capability(FILE, AclWriteCapability), Unsupported)
-    with pytest.raises(InfFsUnsupportedOperationError):
-        fs.acquire_capability(FILE, AclReadCapability)
+    resolved = fs.resolve(FILE)
+    assert not isinstance(resolved, Absent)
+    assert resolved.probe(AclReadCapability) is Unsupported
+    assert resolved.probe(AclWriteCapability) is Unsupported
+    with pytest.raises(InfFsUnsupportedCapabilityError):
+        acquire[AclReadCapability](fs, FILE)
 
 
 @pytest.mark.skipif(os.name == 'nt' or os.geteuid() == 0, reason='POSIX 权限语义（root 不受限制）')
@@ -136,39 +232,44 @@ def test_write_capabilities_rejected_without_permission(tmp_path: Path) -> None:
     create_file(fs)
     os.chmod(tmp_path / 'a.infd', 0o400)
     with pytest.raises(InfFsPermissionError):
-        fs.acquire_capability(FILE, WritableFileCapability)
+        acquire[WritableFileCapability](fs, FILE)
     os.chmod(tmp_path, 0o500)
     with pytest.raises(InfFsPermissionError):
-        fs.acquire_capability(ROOT, WritableDirectoryCapability)
+        acquire[WritableDirectoryCapability](fs, ROOT)
 
 
-def test_acquire_is_context_manager(tmp_path: Path) -> None:
+def test_acquire_returns_unactivated_capabilities(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    with acquire[ReadableFileCapability, StatCapability](fs)(FILE) as (readable, stat):
-        assert read_all(readable, Cursor()) == b'hello'
+    readable_capability, stat_capability = acquire[ReadableFileCapability, StatCapability](fs, FILE)
+    with readable_capability as readable, stat_capability as stat:
+        assert read_all(readable) == b'hello'
         assert stat.stat().size == 5
     with pytest.raises(ValueError):
-        read_all(readable, Cursor())
+        read_all(readable)
 
 
-def test_capability_is_context_manager(tmp_path: Path) -> None:
+def test_capability_close_is_idempotent(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    with fs.acquire_capability(FILE, ReadableFileCapability) as readable:
-        assert read_all(readable, Cursor()) == b'hello'
-    readable.close()  # 幂等
+    (capability_object,) = acquire[ReadableFileCapability](fs, FILE)
+    with capability_object as readable:
+        assert read_all(readable) == b'hello'
+    readable.close()
     with pytest.raises(ValueError):
-        read_all(readable, Cursor())
+        read_all(readable)
 
 
 def test_sync_is_fd_bound(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    sync = fs.acquire_capability(FILE, SyncCapability)
-    fs.acquire_capability(ROOT, WritableDirectoryCapability).rename('a.infd', 'b.infd')
-    sync.sync()  # 仍指向旧 inode，不因路径改名而失效
-    fs.acquire_capability(StandardPath('/b.infd'), SyncCapability).sync()
+    (capability_object,) = acquire[SyncCapability](fs, FILE)
+    with capability_object as sync:
+        with writable_directory(fs) as root:
+            root.rename('a.infd', 'b.infd')
+        sync.sync()  # 仍指向旧 inode，不因路径改名而失效
+    with sync_of(fs, StandardPath('/b.infd')) as sync:
+        sync.sync()
 
 
 @pytest.mark.skipif(os.name == 'nt' or os.geteuid() == 0, reason='POSIX 权限语义（root 不受限制）')
@@ -176,43 +277,46 @@ def test_sync_supports_write_only_file(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
     os.chmod(tmp_path / 'a.infd', 0o200)
-    fs.acquire_capability(FILE, SyncCapability).sync()
+    with sync_of(fs) as sync:
+        sync.sync()
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='Windows 不支持目录 fsync')
 def test_sync_directory_persists_entries(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    fs.acquire_capability(ROOT, SyncCapability).sync()
+    with sync_of(fs, ROOT) as sync:
+        sync.sync()
 
 
 def test_error_mapping(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     with pytest.raises(InfFsNotFoundError):
-        fs.acquire_capability(FILE, ReadableFileCapability)
+        acquire[ReadableFileCapability](fs, FILE)
     create_file(fs)
-    root = fs.acquire_capability(ROOT, WritableDirectoryCapability)
-    with pytest.raises(InfFsAlreadyExistsError):
-        root.create('a.infd', b'')
-    root.mkdir('sub')
-    with pytest.raises(InfFsAlreadyExistsError):
+    with writable_directory(fs) as root:
+        with pytest.raises(InfFsAlreadyExistsError):
+            root.create('a.infd', b'')
         root.mkdir('sub')
+        with pytest.raises(InfFsAlreadyExistsError):
+            root.mkdir('sub')
     with pytest.raises(InfFsIsADirectoryError):
-        fs.acquire_capability(StandardPath('/sub'), ReadableFileCapability)
-    sub = fs.acquire_capability(StandardPath('/sub'), WritableDirectoryCapability)
-    sub.create('x.infd', b'')
-    with pytest.raises(InfFsDirectoryNotEmptyError):
-        root.rmdir('sub')
-    with pytest.raises(InfFsIsADirectoryError):
-        root.unlink('sub')
+        acquire[ReadableFileCapability](fs, StandardPath('/sub'))
+    with writable_directory(fs, StandardPath('/sub')) as sub:
+        sub.create('x.infd', b'')
+    with writable_directory(fs) as root:
+        with pytest.raises(InfFsDirectoryNotEmptyError):
+            root.rmdir('sub')
+        with pytest.raises(InfFsIsADirectoryError):
+            root.unlink('sub')
 
 
 def test_path_containment(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     with pytest.raises(InfFsInvalidPathError):
-        fs.acquire_capability(StandardPath('/../etc/passwd'), StatCapability)
+        acquire[StatCapability](fs, StandardPath('/../etc/passwd'))
     with pytest.raises(InfFsInvalidPathError):
-        fs.acquire_capability(StandardPath('a'), StatCapability)
+        acquire[StatCapability](fs, StandardPath('a'))
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX 符号链接语义')
@@ -225,14 +329,17 @@ def test_symlink_escape_rejected(tmp_path: Path) -> None:
     (root / 'link').symlink_to(outside, target_is_directory=True)
     fs = HostDirectory(root)
     with pytest.raises(InfFsPathEscapeError):
-        fs.acquire_capability(StandardPath('/link/secret.infd'), ReadableFileCapability)
+        acquire[ReadableFileCapability](fs, StandardPath('/link/secret.infd'))
 
 
-def test_cursor_owner_mismatch_rejected(tmp_path: Path) -> None:
+def test_acquire_shares_file_root_and_resolve_is_independent(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
-    create_file(fs, StandardPath('/b.infd'), b'world')
-    first = fs.acquire_capability(FILE, ReadableFileCapability)
-    second = fs.acquire_capability(StandardPath('/b.infd'), ReadableFileCapability)
-    with pytest.raises(ValueError):
-        first.readinto(Cursor(owner=second.owner), bytearray(1))
+    first_capability, second_capability = acquire[ReadableFileCapability, ReadableFileCapability](fs, FILE)
+    assert first_capability.root is second_capability.root
+    with first_capability as first:
+        assert read_all(first) == b'hello'
+    assert second_capability.pos == 5
+    (third_capability,) = acquire[ReadableFileCapability](fs, FILE)
+    assert third_capability.root is not first_capability.root
+    assert third_capability.pos == 0

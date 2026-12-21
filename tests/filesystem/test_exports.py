@@ -28,7 +28,7 @@ def test_nested_packages_are_namespaces_flat_inside() -> None:
     assert fs.backend.HostDirectory is HostDirectory
     assert fs.capabilities.FileInfo is FileInfo
     assert {'HostDirectory', 'MemoryFileSystem', 'MountTable', 'PolicyFileSystem'} <= set(fs.backend.__all__)
-    assert {'Cursor', 'FileInfo', 'ReadableFileCapability', 'PosixModeWriteCapability'} <= set(fs.capabilities.__all__)
+    assert {'FileInfo', 'ReadableFileCapability', 'PosixModeWriteCapability'} <= set(fs.capabilities.__all__)
 
 
 def test_namespace_all_resolves() -> None:

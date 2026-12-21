@@ -1,6 +1,6 @@
 # ADR-0002：文件句柄与打开模式
 
-- 状态：草案（待评审）
+- 状态：已被 ADR-0004 吸收（句柄职责并入能力对象与 `Cursor`）
 - 日期：2026-12-07
 - 决策者：项目维护者
 - 影响版本：0.2.0（破坏性）
@@ -26,7 +26,7 @@ ADR-0001 的 v1 协议只有 `read_bytes` / `write_bytes`：读写被建模成�
 
 - `OpenMode`：`READ`、`WRITE`、`CREATE`、`TRUNCATE`、`APPEND`、`EXCLUSIVE`，以及组合 `READ_WRITE`、`WRITE_TRUNCATE`、`APPEND_CREATE`；
 - `CREATE` / `TRUNCATE` / `APPEND` / `EXCLUSIVE` 是修饰符，必须与 `WRITE` 组合；`EXCLUSIVE` 还需要 `CREATE`；`TRUNCATE` 与 `APPEND` 互斥；
-- 非法模式组合抛 `ValueError`；只读挂载写模式抛 `InfFsReadOnlyError`；不支持写的后端抛 `InfFsUnsupportedOperationError`；
+- 非法模式组合抛 `ValueError`；只读挂载写模式抛 `InfFsReadOnlyError`；不支持写的后端抛 `InfFsUnsupportedCapabilityError`；
 - 句柄关闭后继续操作抛 `ValueError`；不支持的能力抛 `io.UnsupportedOperation`；
 - 同一路径被删除或覆盖后，已打开句柄仍绑定打开时的对象；
 - 不提供文本模式；文本编解码由调用方用 `TextIOWrapper` 完成。
