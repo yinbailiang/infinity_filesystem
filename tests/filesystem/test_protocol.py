@@ -23,6 +23,7 @@ from infinity_filesystem.filesystem import (
     acquire,
     resolve,
 )
+from infinity_filesystem.filesystem.capabilities import POSIX_NAMES, NameSemantics
 from infinity_filesystem.filesystem.protocol import GenericFunctional
 
 PATH = StandardPath('/probe')
@@ -86,6 +87,14 @@ class DuplicateKindCapability(Capability):
 
 class FakeInode:
     f_pos: int = 0
+
+    @property
+    def canonical_path(self) -> StandardPath:
+        return PATH
+
+    @property
+    def name_semantics(self) -> NameSemantics:
+        return POSIX_NAMES
 
     def probe[CapabilityType: Capability](
         self, capability: TypeForm[CapabilityType]

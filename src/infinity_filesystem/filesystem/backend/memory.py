@@ -1,11 +1,12 @@
-"""纯内存后端：``dict`` 目录树，mtime 使用逻辑时钟。"""
+"""纯内存后端：``dict`` 目录树，mtime 使用 datetime UTC 墙上时钟。"""
 
 from __future__ import annotations
 
 import io
-from collections.abc import Buffer, Callable, Iterator
+from collections.abc import Buffer, Iterator
 from dataclasses import dataclass
-from inspect import Traceback
+from datetime import UTC, datetime
+from types import TracebackType
 from typing import TypeForm, cast
 
 from ...errors import (
@@ -42,11 +43,18 @@ from ..capabilities import (
     WritableFileCapability,
     WritableFileHandler,
 )
-from ..protocol import Absent, Capability, File, Resolved, Unknown, Unsupported
+from ..protocol import Absent, Capability, Resolved, Unknown, Unsupported
 
 __all__ = ['MemoryFileSystem']
 
-_LOGICAL_MTIME = MtimeInfo(clock=ClockKind.LOGICAL)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_WALL_MTIME = MtimeInfo(clock=ClockKind.WALL, resolution_ns=1_000)
+
+
+def _now_ns() -> int:
+    """当前 UTC 墙上时间的 Unix 纪元纳秒（datetime 提供微秒精度）。"""
+    delta = datetime.now(UTC) - _EPOCH
+    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
 
 
 @dataclass
@@ -86,10 +94,9 @@ def _validate_entry_name(directory_path: StandardPath, name: str) -> None:
 class _MemoryFile:
     """一次解析得到的 file 对象：携带共享的 ``f_pos``，节点引用指向真实数据。"""
 
-    __slots__ = ('_node', '_path', '_tick_impl', 'f_pos')
+    __slots__ = ('_node', '_path', 'f_pos')
 
-    def __init__(self, tick: Callable[[], int], node: _Node, path: StandardPath) -> None:
-        self._tick_impl = tick
+    def __init__(self, node: _Node, path: StandardPath) -> None:
         self._node = node
         self._path = path
         self.f_pos = 0
@@ -102,8 +109,16 @@ class _MemoryFile:
     def path(self) -> StandardPath:
         return self._path
 
-    def tick(self) -> int:
-        return self._tick_impl()
+    @property
+    def canonical_path(self) -> StandardPath:
+        return self._path
+
+    @property
+    def name_semantics(self) -> NameSemantics:
+        return POSIX_NAMES
+
+    def now_ns(self) -> int:
+        return _now_ns()
 
     def probe[CapabilityType: Capability](
         self, capability: TypeForm[CapabilityType]
@@ -148,12 +163,17 @@ class _MemoryStatCapability(StatCapability):
 
     @property
     def mtime(self) -> MtimeInfo | None:
-        return _LOGICAL_MTIME
+        return _WALL_MTIME
 
     def __enter__(self) -> StatHandler:
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         return None
 
     def stat(self) -> FileInfo:
@@ -168,36 +188,51 @@ class _MemoryStatCapability(StatCapability):
 
 
 class _MemorySyncCapability(SyncCapability):
+    def __init__(self) -> None:
+        self._closed = True
+
     def __enter__(self) -> SyncHandler:
+        self._closed = False
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
-        return None
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._closed = True
 
     def sync(self) -> None:
-        return None
+        if self._closed:
+            raise ValueError('sync 已关闭')
 
 
 class _MemoryReadableFileCapability(ReadableFileCapability):
     def __init__(self, root: _MemoryFile, node: _FileNode) -> None:
         self._root = root
         self._node = node
-
-    @property
-    def root(self) -> File:
-        return self._root
+        self._closed = True
 
     @property
     def pos(self) -> int:
         return self._root.f_pos
 
     def __enter__(self) -> ReadableFileHandler:
+        self._closed = False
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
-        return None
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._closed = True
 
     def readinto(self, buffer: Buffer) -> int:
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
         view = memoryview(buffer).cast('B')
         start = self._root.f_pos
         data = self._node.data
@@ -208,30 +243,32 @@ class _MemoryReadableFileCapability(ReadableFileCapability):
         self._root.f_pos = start + count
         return count
 
-    def close(self) -> None:
-        return None
-
 
 class _MemoryWritableFileCapability(WritableFileCapability):
     def __init__(self, root: _MemoryFile, node: _FileNode) -> None:
         self._root = root
         self._node = node
-
-    @property
-    def root(self) -> File:
-        return self._root
+        self._closed = True
 
     @property
     def pos(self) -> int:
         return self._root.f_pos
 
     def __enter__(self) -> WritableFileHandler:
+        self._closed = False
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
-        return None
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._closed = True
 
     def write(self, data: Buffer) -> int:
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
         payload = bytes(data)
         start = self._root.f_pos
         end = start + len(payload)
@@ -239,14 +276,16 @@ class _MemoryWritableFileCapability(WritableFileCapability):
             self._node.data.extend(b'\x00' * (end - len(self._node.data)))
         self._node.data[start:end] = payload
         self._root.f_pos = end
-        self._node.mtime_ns = self._root.tick()
+        self._node.mtime_ns = self._root.now_ns()
         return len(payload)
 
     def append(self, data: Buffer) -> int:
+        if self._closed:
+            raise ValueError('I/O operation on closed file')
         payload = bytes(data)
         self._node.data.extend(payload)
         self._root.f_pos = len(self._node.data)
-        self._node.mtime_ns = self._root.tick()
+        self._node.mtime_ns = self._root.now_ns()
         return len(payload)
 
 
@@ -256,17 +295,18 @@ class _MemorySeekableFileCapability(SeekableFileCapability):
         self._node = node
 
     @property
-    def root(self) -> File:
-        return self._root
-
-    @property
     def pos(self) -> int:
         return self._root.f_pos
 
     def __enter__(self) -> SeekableFileHandler:
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         return None
 
     def seek(self, offset: int, whence: int) -> int:
@@ -291,22 +331,27 @@ class _MemoryTruncateFileCapability(TruncateFileCapability):
     def __init__(self, root: _MemoryFile, node: _FileNode) -> None:
         self._root = root
         self._node = node
-
-    @property
-    def root(self) -> File:
-        return self._root
+        self._closed = True
 
     @property
     def pos(self) -> int:
         return self._root.f_pos
 
     def __enter__(self) -> TruncateFileHandler:
+        self._closed = False
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
-        return None
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._closed = True
 
     def truncate(self, size: int) -> None:
+        if self._closed:
+            raise ValueError('truncate 未激活或已关闭')
         if size < 0:
             raise ValueError('截断大小不能为负')
         data = self._node.data
@@ -314,7 +359,7 @@ class _MemoryTruncateFileCapability(TruncateFileCapability):
             del data[size:]
         elif size > len(data):
             data.extend(b'\x00' * (size - len(data)))
-        self._node.mtime_ns = self._root.tick()
+        self._node.mtime_ns = self._root.now_ns()
 
 
 class _MemoryReadableDirectoryCapability(ReadableDirectoryCapability):
@@ -327,14 +372,19 @@ class _MemoryReadableDirectoryCapability(ReadableDirectoryCapability):
         return POSIX_NAMES
 
     def __enter__(self) -> ReadableDirectoryHandler:
-        _ensure_live(self._node, self._path)
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         return None
 
     def entries(self) -> Iterator[DirectoryEntry]:
-        _ensure_live(self._node, self._path)
+        if self._node.detached:
+            return iter(())
         snapshot = tuple(
             DirectoryEntry(name=name, kind=_kind_of(child)) for name, child in sorted(self._node.children.items())
         )
@@ -356,67 +406,76 @@ class _MemoryWritableDirectoryCapability(WritableDirectoryCapability):
         return True
 
     def __enter__(self) -> WritableDirectoryHandler:
-        _ensure_live(self._node, self._path)
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         return None
 
     def create(self, name: str, data: bytes) -> None:
-        _ensure_live(self._node, self._path)
         _validate_entry_name(self._path, name)
+        target = self._path / name
+        _ensure_live(self._node, target)
         if name in self._node.children:
-            raise InfFsAlreadyExistsError('条目已存在', path=self._path / name)
-        self._node.children[name] = _FileNode(data=bytearray(data), mtime_ns=self._root.tick())
-        self._node.mtime_ns = self._root.tick()
+            raise InfFsAlreadyExistsError('条目已存在', path=target)
+        self._node.children[name] = _FileNode(data=bytearray(data), mtime_ns=self._root.now_ns())
+        self._node.mtime_ns = self._root.now_ns()
 
     def replace(self, name: str, data: bytes) -> None:
-        _ensure_live(self._node, self._path)
         _validate_entry_name(self._path, name)
+        target = self._path / name
+        _ensure_live(self._node, target)
         existing = self._node.children.get(name)
         if isinstance(existing, _DirectoryNode):
-            raise InfFsIsADirectoryError('目标路径是目录', path=self._path / name)
-        self._node.children[name] = _FileNode(data=bytearray(data), mtime_ns=self._root.tick())
-        self._node.mtime_ns = self._root.tick()
+            raise InfFsIsADirectoryError('目标路径是目录', path=target)
+        self._node.children[name] = _FileNode(data=bytearray(data), mtime_ns=self._root.now_ns())
+        self._node.mtime_ns = self._root.now_ns()
 
     def unlink(self, name: str) -> None:
-        _ensure_live(self._node, self._path)
         _validate_entry_name(self._path, name)
+        target = self._path / name
+        _ensure_live(self._node, target)
         child = self._node.children.get(name)
         if child is None:
-            raise InfFsNotFoundError('条目不存在', path=self._path / name)
+            raise InfFsNotFoundError('条目不存在', path=target)
         if isinstance(child, _DirectoryNode):
-            raise InfFsIsADirectoryError('不能 unlink 目录', path=self._path / name)
+            raise InfFsIsADirectoryError('不能 unlink 目录', path=target)
         del self._node.children[name]
-        self._node.mtime_ns = self._root.tick()
+        self._node.mtime_ns = self._root.now_ns()
 
     def mkdir(self, name: str) -> None:
-        _ensure_live(self._node, self._path)
         _validate_entry_name(self._path, name)
+        target = self._path / name
+        _ensure_live(self._node, target)
         if name in self._node.children:
-            raise InfFsAlreadyExistsError('条目已存在', path=self._path / name)
-        self._node.children[name] = _DirectoryNode(mtime_ns=self._root.tick())
-        self._node.mtime_ns = self._root.tick()
+            raise InfFsAlreadyExistsError('条目已存在', path=target)
+        self._node.children[name] = _DirectoryNode(mtime_ns=self._root.now_ns())
+        self._node.mtime_ns = self._root.now_ns()
 
     def rmdir(self, name: str) -> None:
-        _ensure_live(self._node, self._path)
         _validate_entry_name(self._path, name)
+        target = self._path / name
+        _ensure_live(self._node, target)
         child = self._node.children.get(name)
         if child is None:
-            raise InfFsNotFoundError('条目不存在', path=self._path / name)
+            raise InfFsNotFoundError('条目不存在', path=target)
         if not isinstance(child, _DirectoryNode):
-            raise InfFsNotADirectoryError('目标不是目录', path=self._path / name)
+            raise InfFsNotADirectoryError('目标不是目录', path=target)
         if child.children:
-            raise InfFsDirectoryNotEmptyError('目录非空', path=self._path / name)
+            raise InfFsDirectoryNotEmptyError('目录非空', path=target)
         del self._node.children[name]
         child.detached = True
-        child.mtime_ns = self._root.tick()
-        self._node.mtime_ns = self._root.tick()
+        child.mtime_ns = self._root.now_ns()
+        self._node.mtime_ns = self._root.now_ns()
 
     def rename(self, old: str, new: str) -> None:
-        _ensure_live(self._node, self._path)
         _validate_entry_name(self._path, old)
         _validate_entry_name(self._path, new)
+        _ensure_live(self._node, self._path / old)
         source = self._node.children.get(old)
         if source is None:
             raise InfFsNotFoundError('条目不存在', path=self._path / old)
@@ -429,11 +488,12 @@ class _MemoryWritableDirectoryCapability(WritableDirectoryCapability):
                     raise InfFsNotADirectoryError('目标不是目录', path=self._path / new)
                 if target.children:
                     raise InfFsDirectoryNotEmptyError('目标目录非空', path=self._path / new)
+                target.detached = True
             elif isinstance(target, _DirectoryNode):
                 raise InfFsIsADirectoryError('目标路径是目录', path=self._path / new)
         del self._node.children[old]
         self._node.children[new] = source
-        self._node.mtime_ns = self._root.tick()
+        self._node.mtime_ns = self._root.now_ns()
 
 
 class MemoryFileSystem:
@@ -441,18 +501,13 @@ class MemoryFileSystem:
 
     提供 stat / readable-file / writable-file / seekable-file / truncate-file /
     readable-directory / writable-directory / sync 能力；条目名按 POSIX 语义，
-    mtime 使用逻辑时钟，排他创建是原子的。
+    mtime 使用 datetime UTC 墙上时钟，排他创建是原子的。
     """
 
-    __slots__ = ('_clock', '_root')
+    __slots__ = ('_root',)
 
     def __init__(self) -> None:
-        self._clock = 0
-        self._root = _DirectoryNode()
-
-    def _tick(self) -> int:
-        self._clock += 1
-        return self._clock
+        self._root = _DirectoryNode(mtime_ns=_now_ns())
 
     def resolve(self, path: StandardPath) -> Resolved:
         if not path.is_absolute():
@@ -467,4 +522,4 @@ class MemoryFileSystem:
             if child is None:
                 return Absent(InfFsNotFoundError('路径不存在', path=path))
             node = child
-        return _MemoryFile(self._tick, node, path)
+        return _MemoryFile(node, path)

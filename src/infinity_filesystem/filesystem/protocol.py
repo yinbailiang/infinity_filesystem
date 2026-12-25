@@ -3,8 +3,9 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from inspect import Traceback
+from types import TracebackType
 from typing import (
+    TYPE_CHECKING,
     Any,
     ClassVar,
     Final,
@@ -24,6 +25,9 @@ from ..errors import (
 )
 from ..path import StandardPath
 from .generic import GenericFunctional
+
+if TYPE_CHECKING:
+    from .capabilities.names import NameSemantics
 
 Unsupported: Final = sentinel('Unsupported')
 """不支持该能力"""
@@ -98,7 +102,12 @@ class Capability(ABC):
     def __enter__(self) -> CapabilityHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
 type ProbeResult[CapabilityType: Capability] = CapabilityType | Unsupported | Unknown
@@ -106,9 +115,22 @@ type ProbeResult[CapabilityType: Capability] = CapabilityType | Unsupported | Un
 
 @runtime_checkable
 class File(Protocol):
-    """文件对象；``f_pos`` 是同一次解析共享的文件位置。"""
+    """文件对象。
 
-    f_pos: int
+    ``canonical_path`` 是后端解析符号链接等别名后的规范路径（后端根内绝对
+    ``StandardPath``）；``name_semantics`` 是该后端对路径分量的名称语义，供策略层
+    按后端口径匹配规则。
+
+    ``probe`` 是能力轴探测且**不抛出异常**：后端不认识的能力返回 ``Unknown``，
+    知道但不支持（类型不匹配、只读挂载、策略拒绝、权限不足等）返回 ``Unsupported``。
+    路径轴错误由 ``FileSystem.resolve`` 以 ``Absent`` 表达。
+    """
+
+    @property
+    def canonical_path(self) -> StandardPath: ...
+
+    @property
+    def name_semantics(self) -> 'NameSemantics': ...
 
     def probe[CapabilityType: Capability](
         self, capability: TypeForm[CapabilityType]

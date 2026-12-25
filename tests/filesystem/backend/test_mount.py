@@ -4,22 +4,27 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any, cast
+from types import TracebackType
+from typing import Any, ClassVar, cast
 
 import pytest
 
 from infinity_filesystem import (
+    InfFsAlreadyExistsError,
     InfFsInvalidPathError,
     InfFsMountConflictError,
     InfFsMountNotFoundError,
     InfFsNotFoundError,
-    InfFsReadOnlyError,
+    InfFsUnsupportedCapabilityError,
     StandardPath,
 )
 from infinity_filesystem.filesystem import (
     Absent,
+    Capability,
     FileSystem,
     OpenMode,
+    Unknown,
+    Unsupported,
     acquire,
     openfs,
     read_all,
@@ -37,11 +42,13 @@ from infinity_filesystem.filesystem.capabilities import (
     ReadableMountHandler,
     StatCapability,
     StatHandler,
+    SyncCapability,
     WritableDirectoryCapability,
     WritableDirectoryHandler,
     WritableFileCapability,
     WritableMountCapability,
 )
+from infinity_filesystem.filesystem.protocol import CapabilityHandler
 
 ROOT = StandardPath('/')
 
@@ -127,6 +134,35 @@ def test_virtual_listing_and_unmount() -> None:
         acquire[StatCapability](table, StandardPath('/data'))
 
 
+def test_mount_remaps_absent_error_path_to_namespace_path() -> None:
+    table = make_table()
+    mount(table, 'data', MemoryFileSystem())
+    resolved = table.resolve(StandardPath('/data/missing.infd'))
+    assert isinstance(resolved, Absent)
+    assert isinstance(resolved.error, InfFsNotFoundError)
+    assert resolved.error.path == StandardPath('/data/missing.infd')
+
+
+def test_mount_table_exposes_no_public_mutation_helpers() -> None:
+    table = make_table()
+    public = {name for name in dir(table) if not name.startswith('_')}
+    assert public == {'resolve'}
+
+
+def test_mounted_file_canonical_path_composes_mount_prefix() -> None:
+    table = make_table()
+    backend = MemoryFileSystem()
+    mount(table, 'data', backend)
+    with writable_directory(backend, ROOT) as root:
+        root.create('a.infd', b'x')
+    resolved = table.resolve(StandardPath('/data/a.infd'))
+    assert not isinstance(resolved, Absent)
+    assert resolved.canonical_path == StandardPath('/data/a.infd')
+    mounted_root = table.resolve(StandardPath('/data'))
+    assert not isinstance(mounted_root, Absent)
+    assert mounted_root.canonical_path == StandardPath('/data')
+
+
 def test_nested_mounts_and_merged_listing() -> None:
     table = make_table()
     mount(table, 'src', MemoryFileSystem())
@@ -159,10 +195,9 @@ def test_readonly_mount_rejects_write_capabilities() -> None:
         assert read_all(readable) == b'x'
     resolved = table.resolve(StandardPath('/ro/a.infd'))
     assert not isinstance(resolved, Absent)
-    with pytest.raises(InfFsReadOnlyError):
-        resolved.probe(WritableFileCapability)
+    assert resolved.probe(WritableFileCapability) is Unsupported
     for capability in (WritableFileCapability, WritableDirectoryCapability, WritableMountCapability):
-        with pytest.raises(InfFsReadOnlyError):
+        with pytest.raises(InfFsUnsupportedCapabilityError):
             cast(Any, acquire)[capability](table, StandardPath('/ro'))
 
 
@@ -209,3 +244,55 @@ def test_openfs_through_mount() -> None:
         handle.write(b'hi')
     with openfs(table, StandardPath('/data/x.infd')) as handle:
         assert handle.read() == b'hi'
+
+
+class VirtualProbeCapability(Capability):
+    """挂载表虚拟节点不认识的探针能力。"""
+
+    kind: ClassVar[str] = 'mount-virtual-probe'
+
+    def __enter__(self) -> CapabilityHandler:
+        raise NotImplementedError
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        return None
+
+
+def test_virtual_directory_probe_distinguishes_unknown_and_unsupported() -> None:
+    table = make_table()
+    resolved = table.resolve(ROOT)
+    assert not isinstance(resolved, Absent)
+    assert resolved.probe(VirtualProbeCapability) is Unknown
+    assert resolved.probe(WritableDirectoryCapability) is Unsupported
+    assert resolved.probe(SyncCapability) is Unsupported
+    assert isinstance(resolved.probe(ReadableDirectoryCapability), ReadableDirectoryCapability)
+
+
+def test_capability_errors_report_namespace_paths() -> None:
+    table = make_table()
+    mount(table, 'data', MemoryFileSystem())
+    with writable_directory(table, StandardPath('/data')) as directory:
+        directory.create('a.infd', b'x')
+        with pytest.raises(InfFsAlreadyExistsError) as excinfo:
+            directory.create('a.infd', b'')
+        assert excinfo.value.path == StandardPath('/data/a.infd')
+        with pytest.raises(InfFsNotFoundError) as excinfo:
+            directory.unlink('missing')
+        assert excinfo.value.path == StandardPath('/data/missing')
+
+
+def test_nested_mount_capability_errors_report_full_namespace_path() -> None:
+    table = make_table()
+    inner = make_table()
+    mount(inner, 'inner', MemoryFileSystem())
+    mount(table, 'data', inner)
+    with writable_directory(table, StandardPath('/data/inner')) as directory:
+        directory.create('a.infd', b'x')
+        with pytest.raises(InfFsAlreadyExistsError) as excinfo:
+            directory.create('a.infd', b'')
+        assert excinfo.value.path == StandardPath('/data/inner/a.infd')

@@ -5,8 +5,8 @@ from __future__ import annotations
 import enum
 import io
 from collections.abc import Buffer
-from inspect import Traceback
-from typing import Callable, TypeForm, cast
+from types import TracebackType
+from typing import TypeForm, cast
 
 from ..errors import (
     InfFsAlreadyExistsError,
@@ -110,13 +110,9 @@ def _exit_capability(
     capability_object: Capability,
     exc_type: type[BaseException] | None,
     exc: BaseException | None,
-    tb: Traceback | None,
+    tb: TracebackType | None,
 ) -> None:
-    exit_method = cast(
-        Callable[[type[BaseException] | None, BaseException | None, Traceback | None], None],
-        capability_object.__exit__,
-    )
-    exit_method(exc_type, exc, tb)
+    capability_object.__exit__(exc_type, exc, tb)
 
 
 def _create_empty(file_system: FileSystem, path: StandardPath) -> None:
@@ -256,7 +252,6 @@ def openfs(file_system: FileSystem, path: StandardPath, mode: OpenMode = OpenMod
         if mode & OpenMode.TRUNCATE:
             truncate_capability = _require(file, TruncateFileCapability, path)
             truncate_handler = cast(TruncateFileHandler, _enter(truncate_capability, entered))
-            truncate_handler.truncate(0)
         if mode & OpenMode.READ:
             readable_capability = _require(file, ReadableFileCapability, path)
             read_handler = cast(ReadableFileHandler, _enter(readable_capability, entered))
@@ -270,6 +265,8 @@ def openfs(file_system: FileSystem, path: StandardPath, mode: OpenMode = OpenMod
             sync_capability = _optional(file, SyncCapability)
             if sync_capability is not None:
                 sync_handler = cast(SyncHandler, _enter(sync_capability, entered))
+        if truncate_handler is not None:
+            truncate_handler.truncate(0)
     except BaseException:
         for capability_object in reversed(entered):
             _exit_capability(capability_object, None, None, None)

@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from typing import TypeForm, cast
 
-from ..errors import InfFsUnknownCapabilityError, InfFsUnsupportedCapabilityError
+from ..errors import (
+    InfFsAccessError,
+    InfFsPathError,
+    InfFsUnknownCapabilityError,
+    InfFsUnsupportedCapabilityError,
+)
 from ..path import StandardPath
 from .capabilities import DirectoryEntry, FileKind, ReadableDirectoryCapability
 from .protocol import Absent, Capability, FileSystem, Unknown, Unsupported
@@ -27,7 +32,7 @@ def _read_directory(
 ) -> tuple[DirectoryEntry, ...] | None:
     resolved = file_system.resolve(path)
     if isinstance(resolved, Absent):
-        _report(on_skip, path, 'absent')
+        _report(on_skip, path, 'denied' if isinstance(resolved.error, InfFsAccessError) else 'absent')
         return None
     probed = resolved.probe(ReadableDirectoryCapability)
     if probed is Unknown:
@@ -36,8 +41,15 @@ def _read_directory(
     if probed is Unsupported:
         _report(on_skip, path, 'unsupported')
         return None
-    with probed as handler:
-        return tuple(handler.entries())
+    try:
+        with probed as handler:
+            return tuple(handler.entries())
+    except InfFsAccessError:
+        _report(on_skip, path, 'denied')
+        return None
+    except InfFsPathError:
+        _report(on_skip, path, 'absent')
+        return None
 
 
 def walk(

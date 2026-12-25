@@ -6,7 +6,7 @@ from infinity_filesystem.filesystem.capabilities import ClockKind, FileInfo, Fil
 
 
 def test_clock_kind_values() -> None:
-    assert {kind.value for kind in ClockKind} == {'wall', 'logical', 'unknown'}
+    assert {kind.value for kind in ClockKind} == {'wall', 'unknown'}
 
 
 def test_file_kind_values() -> None:

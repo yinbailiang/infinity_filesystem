@@ -7,10 +7,10 @@
 - **能力对象**：能力是绑定路径的不透明句柄；`with capability as handler` 进入时
   取得处理器，处理器方法即 API。读、写、截断、定位、同步、权限各自独立，后端只
   实现自己支持的子集。
-- **解析与探测分离**：`FileSystem.resolve` 返回 `File`（携带本次 `f_pos`）或
-  `Absent`；`File.probe` 返回能力对象 / `Unsupported` / `Unknown`；`acquire[...]`
+- **解析与探测分离**：`FileSystem.resolve` 返回不透明 `File` 或 `Absent`；
+  `File.probe` 返回能力对象 / `Unsupported` / `Unknown`；`acquire[...]`
   基于同一次解析获取能力元组。
-- 后端：`MemoryFileSystem`（逻辑时钟）、`HostDirectory`（fd 语义、真实权限、fsync）。
+- 后端：`MemoryFileSystem`（UTC 墙上时钟、POSIX 删除后句柄语义）、`HostDirectory`（fd 语义、真实权限、fsync）。
 - 组合：`MountTable`（挂载即能力、只读挂载）、`PolicyFileSystem`（按路径衰减）。
 - 适配：`openfs` 返回 `io.RawIOBase`；`walk` / `read_chunks` / `write_all` 提供遍历与流式。
 - 不提供：FUSE、SQLite、Overlay、安全沙盒、并发控制（见 `docs/adr/0004`）。
@@ -70,6 +70,8 @@ resolved = fs.resolve(StandardPath('/notes.txt'))
 if isinstance(resolved, Absent):
     ...  # 路径不存在 / 非法 / 越界 / 无权限（error 携带原因）
 else:
+    # resolved.canonical_path 为后端解析符号链接等别名后的规范路径；
+    # resolved.name_semantics 为后端名称折叠语义（大小写 / Unicode）。
     probe = resolved.probe(ReadableFileCapability)
     if probe is Unsupported:
         ...  # 后端明确不支持
@@ -85,14 +87,16 @@ with readable_capability as readable, writable_capability as writable:
     ...
 # acquire 返回能力元组，不激活资源；能力自身只是报告，
 # 操作需通过 with capability as handler 取得处理器；
-# 生命周期由 with 进入/退出管理（处理器 close 幂等）；
+# 生命周期由 with 进入/退出管理，处理器协议不暴露 close()；
 # 跨作用域持有用 contextlib.ExitStack.enter_context(capability)
 ```
 
+处理器退出后不可再用：`with` 退出后的处理器操作抛 `ValueError`；重新进入同一能力会重新激活。
+
 处理器方法即操作：`readinto(buffer)` / `write(data)` / `append(data)` /
-`seek(offset, whence)` / `entries()` / `stat()` / `create(name, data)` 等；位置由
-root file 的 `f_pos` 承载（能力 `pos` 只读转发，能力 `root` 指向本次解析的 file）。
-能力元数据（`root`、`pos`、`names`、`mtime`、`create_exclusive`）留在能力对象上。
+`seek(offset, whence)` / `entries()` / `stat()` / `create(name, data)` 等；文件
+当前位置与底层节点是后端实现细节，能力对象只暴露只读元数据 `pos`。
+能力元数据（`pos`、`names`、`mtime`、`create_exclusive`）留在能力对象上。
 
 ## 后端与组合
 
@@ -111,10 +115,21 @@ with mounter_capability as mounter:
 ```
 
 - 挂载/卸载只能通过 `WritableMountCapability`；`mount()` 会拒绝直接与间接的挂载环。
-- 只读挂载（`readonly=True`）在获取写类能力时抛 `InfFsReadOnlyError`。
+- 只读挂载（`readonly=True`）的写类能力在 `probe` 返回 `Unsupported`，
+  `acquire` 抛 `InfFsUnsupportedCapabilityError`。
+- 挂载表把能力操作抛出的 `InfFsError.path` 重写为全局命名空间路径；虚拟目录上
+  库内已知但不可用的能力在 `probe` 返回 `Unsupported`，未知能力返回 `Unknown`。
 - `PolicyFileSystem(backend, rules, default=...)` 在解析与获取点按顺序匹配 glob，默认拒绝；
-  路径整体无权时 `resolve` 返回 `Absent(InfFsPermissionError)`；单侧能力拒绝在 `probe`
-  抛 `InfFsPermissionError`。
+  匹配基于后端的 `File.canonical_path` 与 `File.name_semantics`，符号链接别名和
+  大小写/Unicode 等价路径按同一资源授权。路径整体无权时 `resolve` 返回
+  `Absent(InfFsPermissionError)`；单侧能力拒绝在 `probe` 返回 `Unsupported`
+  （`acquire` 抛 `InfFsUnsupportedCapabilityError`）。例如只授 `Access.WRITE` 的
+  路径仍可 `resolve` 供写操作使用，读能力 `probe` 为 `Unsupported`；`resolve` 成功
+  只表示路径至少一侧可用，读写可用性统一看 `probe`/`acquire`。
+- `HostDirectory` 在 POSIX（Linux/macOS）上持有根目录 fd，按分量用 `dir_fd` / `openat`
+  语义解析并打开节点；`resolve` 返回的 `File` 在获取时即持有 fd（对齐 Linux `open` 语义），
+  后续能力共享该 fd，rename/unlink 不会使已获取的能力失效；Windows 回退路径实现。
+  仍不是安全沙盒，不承诺抵御对已打开目标本身的并发替换。
 
 ## 遍历与流式
 

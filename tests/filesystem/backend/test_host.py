@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -20,6 +20,7 @@ from infinity_filesystem import (
     InfFsPermissionError,
     InfFsUnsupportedCapabilityError,
     StandardPath,
+    host_mtime_resolution_ns,
 )
 from infinity_filesystem.filesystem import Absent, Unsupported, acquire, read_all, walk
 from infinity_filesystem.filesystem.backend import HostDirectory
@@ -142,11 +143,12 @@ def test_create_write_read_roundtrip(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
     assert read_file(fs) == b'hello'
-    (capability_object,) = acquire[WritableFileCapability](fs, FILE)
-    capability_object.root.f_pos = 1
-    with capability_object as writable:
+    seekable_capability, writable_capability = acquire[SeekableFileCapability, WritableFileCapability](fs, FILE)
+    with seekable_capability as seekable:
+        assert seekable.seek(1, os.SEEK_SET) == 1
+    with writable_capability as writable:
         assert writable.write(b'EY') == 2
-    assert capability_object.pos == 3
+    assert writable_capability.pos == 3
     assert read_file(fs) == b'hEYlo'
     (stat_capability,) = acquire[StatCapability](fs, FILE)
     assert stat_capability.mtime is not None
@@ -236,10 +238,16 @@ def test_write_capabilities_rejected_without_permission(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
     os.chmod(tmp_path / 'a.infd', 0o400)
-    with pytest.raises(InfFsPermissionError):
+    resolved_file = fs.resolve(FILE)
+    assert not isinstance(resolved_file, Absent)
+    assert resolved_file.probe(WritableFileCapability) is Unsupported
+    with pytest.raises(InfFsUnsupportedCapabilityError):
         acquire[WritableFileCapability](fs, FILE)
     os.chmod(tmp_path, 0o500)
-    with pytest.raises(InfFsPermissionError):
+    resolved_root = fs.resolve(ROOT)
+    assert not isinstance(resolved_root, Absent)
+    assert resolved_root.probe(WritableDirectoryCapability) is Unsupported
+    with pytest.raises(InfFsUnsupportedCapabilityError):
         acquire[WritableDirectoryCapability](fs, ROOT)
 
 
@@ -247,20 +255,28 @@ def test_acquire_returns_unactivated_capabilities(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
     readable_capability, stat_capability = acquire[ReadableFileCapability, StatCapability](fs, FILE)
+    assert readable_capability.pos == 0
+    assert stat_capability.mtime is not None
     with readable_capability as readable, stat_capability as stat:
         assert read_all(readable) == b'hello'
         assert stat.stat().size == 5
     with pytest.raises(ValueError):
         read_all(readable)
+    (directory_capability,) = acquire[WritableDirectoryCapability](fs, ROOT)
+    names = directory_capability.names
+    assert directory_capability.create_exclusive is True
+    (read_directory_capability,) = acquire[ReadableDirectoryCapability](fs, ROOT)
+    assert read_directory_capability.names is names
 
 
-def test_capability_close_is_idempotent(tmp_path: Path) -> None:
+def test_exit_stack_manages_capability_lifecycle(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
     (capability_object,) = acquire[ReadableFileCapability](fs, FILE)
-    with capability_object as readable:
+    with ExitStack() as stack:
+        readable = stack.enter_context(capability_object)
+        assert not hasattr(readable, 'close')
         assert read_all(readable) == b'hello'
-    readable.close()
     with pytest.raises(ValueError):
         read_all(readable)
 
@@ -326,7 +342,7 @@ def test_error_mapping(tmp_path: Path) -> None:
         root.mkdir('sub')
         with pytest.raises(InfFsAlreadyExistsError):
             root.mkdir('sub')
-    with pytest.raises(InfFsIsADirectoryError):
+    with pytest.raises(InfFsUnsupportedCapabilityError):
         acquire[ReadableFileCapability](fs, StandardPath('/sub'))
     with writable_directory(fs, StandardPath('/sub')) as sub:
         sub.create('x.infd', b'')
@@ -344,8 +360,10 @@ def test_replace_and_rename_without_open_handles(tmp_path: Path) -> None:
     create_file(fs)
     with writable_directory(fs) as root:
         root.replace('a.infd', b'new!')
+        root.replace('fresh.infd', b'fresh')
         root.rename('a.infd', 'b.infd')
     assert read_file(fs, StandardPath('/b.infd')) == b'new!'
+    assert read_file(fs, StandardPath('/fresh.infd')) == b'fresh'
     with pytest.raises(InfFsNotFoundError):
         read_file(fs, FILE)
     with writable_directory(fs) as root:
@@ -354,7 +372,7 @@ def test_replace_and_rename_without_open_handles(tmp_path: Path) -> None:
             root.replace('sub', b'x')
 
 
-def test_capability_probes_validate_node_kind(tmp_path: Path) -> None:
+def test_capability_probes_return_unsupported_for_wrong_node_kind(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
     with writable_directory(fs) as root:
@@ -363,16 +381,11 @@ def test_capability_probes_validate_node_kind(tmp_path: Path) -> None:
     resolved_dir = fs.resolve(StandardPath('/sub'))
     assert not isinstance(resolved_file, Absent)
     assert not isinstance(resolved_dir, Absent)
-    with pytest.raises(InfFsIsADirectoryError):
-        resolved_dir.probe(WritableFileCapability)
-    with pytest.raises(InfFsIsADirectoryError):
-        resolved_dir.probe(SeekableFileCapability)
-    with pytest.raises(InfFsIsADirectoryError):
-        resolved_dir.probe(TruncateFileCapability)
-    with pytest.raises(InfFsNotADirectoryError):
-        resolved_file.probe(ReadableDirectoryCapability)
-    with pytest.raises(InfFsNotADirectoryError):
-        resolved_file.probe(WritableDirectoryCapability)
+    assert resolved_dir.probe(WritableFileCapability) is Unsupported
+    assert resolved_dir.probe(SeekableFileCapability) is Unsupported
+    assert resolved_dir.probe(TruncateFileCapability) is Unsupported
+    assert resolved_file.probe(ReadableDirectoryCapability) is Unsupported
+    assert resolved_file.probe(WritableDirectoryCapability) is Unsupported
 
 
 def test_directory_name_validation_and_missing_entries(tmp_path: Path) -> None:
@@ -407,6 +420,39 @@ def test_host_directory_requires_directory_root(tmp_path: Path) -> None:
         HostDirectory(tmp_path / 'missing')
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX fd 语义：获取时已打开 fd')
+def test_resolved_file_holds_fd_before_probe(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    resolved = fs.resolve(FILE)
+    assert not isinstance(resolved, Absent)
+    (tmp_path / 'a.infd').unlink()
+    capability = resolved.probe(ReadableFileCapability)
+    assert isinstance(capability, ReadableFileCapability)
+    with capability as readable:
+        assert read_all(readable) == b'hello'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX fd 语义：获取时已打开 fd')
+def test_acquired_fd_survives_unlink(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    (readable_capability,) = acquire[ReadableFileCapability](fs, FILE)
+    (writable_capability,) = acquire[WritableFileCapability](fs, FILE)
+    (truncate_capability,) = acquire[TruncateFileCapability](fs, FILE)
+    (stat_capability,) = acquire[StatCapability](fs, FILE)
+    (tmp_path / 'a.infd').unlink()
+    with readable_capability as readable:
+        assert read_all(readable) == b'hello'
+    with writable_capability as writable:
+        assert writable.write(b'X') == 1
+    with stat_capability as stat:
+        assert stat.stat().size == 5
+    with truncate_capability as truncate:
+        truncate.truncate(0)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows 路径回退在进入时打开文件')
 def test_capability_enter_maps_missing_file_errors(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
@@ -466,14 +512,194 @@ def test_symlink_escape_rejected(tmp_path: Path) -> None:
         acquire[ReadableFileCapability](fs, StandardPath('/link/secret.infd'))
 
 
-def test_acquire_shares_file_root_and_resolve_is_independent(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX 符号链接语义')
+def test_symlink_canonical_path_and_capability_stays_on_target(tmp_path: Path) -> None:
+    (tmp_path / 'first.infd').write_bytes(b'first')
+    (tmp_path / 'second.infd').write_bytes(b'second')
+    link = tmp_path / 'link'
+    link.symlink_to(tmp_path / 'first.infd')
+    fs = make_fs(tmp_path)
+    resolved = fs.resolve(StandardPath('/link'))
+    assert not isinstance(resolved, Absent)
+    assert resolved.canonical_path == StandardPath('/first.infd')
+    (readable_capability,) = acquire[ReadableFileCapability](fs, StandardPath('/link'))
+    link.unlink()
+    link.symlink_to(tmp_path / 'second.infd')
+    with readable_capability as readable:
+        assert read_all(readable) == b'first'
+
+
+def test_walk_reports_unsupported_for_file_root(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    skipped: list[tuple[str, str]] = []
+    assert list(walk(fs, FILE, on_skip=lambda path, reason: skipped.append((str(path), reason)))) == []
+    assert skipped == [('/a.infd', 'unsupported')]
+
+
+def test_handlers_reject_operations_after_exit(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    (write_capability,) = acquire[WritableFileCapability](fs, FILE)
+    with write_capability as writable:
+        assert writable.write(b'HE') == 2
+    with pytest.raises(ValueError):
+        writable.write(b'x')
+    with pytest.raises(ValueError):
+        writable.append(b'x')
+    (truncate_capability,) = acquire[TruncateFileCapability](fs, FILE)
+    with truncate_capability as truncate:
+        truncate.truncate(1)
+    with pytest.raises(ValueError):
+        truncate.truncate(1)
+    (sync_capability,) = acquire[SyncCapability](fs, FILE)
+    with sync_capability as sync:
+        sync.sync()
+    with pytest.raises(ValueError):
+        sync.sync()
+
+
+def test_acquire_shares_file_position_and_resolve_is_independent(tmp_path: Path) -> None:
     fs = make_fs(tmp_path)
     create_file(fs)
     first_capability, second_capability = acquire[ReadableFileCapability, ReadableFileCapability](fs, FILE)
-    assert first_capability.root is second_capability.root
+    assert first_capability.pos == 0
+    assert second_capability.pos == 0
     with first_capability as first:
         assert read_all(first) == b'hello'
     assert second_capability.pos == 5
     (third_capability,) = acquire[ReadableFileCapability](fs, FILE)
-    assert third_capability.root is not first_capability.root
     assert third_capability.pos == 0
+
+
+@pytest.mark.skipif(os.name == 'nt' or os.geteuid() == 0, reason='POSIX 权限语义')
+def test_directory_os_errors_are_mapped(tmp_path: Path) -> None:
+    directory = tmp_path / 'root'
+    directory.mkdir()
+    fs = HostDirectory(directory)
+    with writable_directory(fs) as root:
+        root.create('a.infd', b'a')
+        root.mkdir('empty')
+    with writable_directory(fs) as root:
+        os.chmod(directory, 0o500)
+        try:
+            with pytest.raises(InfFsPermissionError):
+                root.create('new.infd', b'')
+            with pytest.raises(InfFsPermissionError):
+                root.replace('a.infd', b'x')
+            with pytest.raises(InfFsPermissionError):
+                root.unlink('a.infd')
+            with pytest.raises(InfFsPermissionError):
+                root.mkdir('sub')
+            with pytest.raises(InfFsPermissionError):
+                root.rmdir('empty')
+            with pytest.raises(InfFsPermissionError):
+                root.rename('a.infd', 'b.infd')
+        finally:
+            os.chmod(directory, 0o700)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX 符号链接语义')
+def test_posix_relative_symlink_resolution_and_escape(tmp_path: Path) -> None:
+    root = tmp_path / 'root'
+    root.mkdir()
+    (root / 'secret.infd').write_bytes(b'secret')
+    (root / 'public').mkdir()
+    (root / 'public' / 'up').symlink_to('../secret.infd')
+    (root / 'public' / 'self').symlink_to('.')
+    (root / 'loop_a').symlink_to('loop_b')
+    (root / 'loop_b').symlink_to('loop_a')
+    (root / 'public' / 'escape').symlink_to('../../outside')
+    fs = HostDirectory(root)
+    resolved = fs.resolve(StandardPath('/public/up'))
+    assert not isinstance(resolved, Absent)
+    assert resolved.canonical_path == StandardPath('/secret.infd')
+    assert read_file(fs, StandardPath('/public/up')) == b'secret'
+    self_dir = fs.resolve(StandardPath('/public/self'))
+    assert not isinstance(self_dir, Absent)
+    assert self_dir.canonical_path == StandardPath('/public')
+    assert isinstance(self_dir.probe(ReadableDirectoryCapability), ReadableDirectoryCapability)
+    loop = fs.resolve(StandardPath('/loop_a'))
+    assert isinstance(loop, Absent)
+    assert isinstance(loop.error, InfFsPathEscapeError)
+    escape = fs.resolve(StandardPath('/public/escape'))
+    assert isinstance(escape, Absent)
+    assert isinstance(escape.error, InfFsPathEscapeError)
+
+
+@pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='POSIX FIFO')
+def test_posix_special_file_resolves_without_fd(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    os.mkfifo(tmp_path / 'pipe')
+    resolved = fs.resolve(StandardPath('/pipe'))
+    assert not isinstance(resolved, Absent)
+    assert resolved.canonical_path == StandardPath('/pipe')
+    with stat_of(fs, StandardPath('/pipe')) as stat:
+        assert stat.stat().kind is FileKind.OTHER
+
+
+@pytest.mark.skipif(os.name == 'nt' or os.geteuid() == 0, reason='POSIX 权限语义')
+def test_posix_dirfd_handles_locked_nodes(tmp_path: Path) -> None:
+    root = tmp_path / 'root'
+    root.mkdir()
+    (root / 'locked.infd').write_bytes(b'hello')
+    (root / 'locked_dir').mkdir()
+    fs = HostDirectory(root)
+    os.chmod(root / 'locked.infd', 0o000)
+    os.chmod(root / 'locked_dir', 0o000)
+    try:
+        resolved = fs.resolve(StandardPath('/locked.infd'))
+        assert not isinstance(resolved, Absent)
+        assert resolved.probe(ReadableFileCapability) is Unsupported
+        assert resolved.probe(WritableFileCapability) is Unsupported
+        with stat_of(fs, StandardPath('/locked.infd')) as stat:
+            assert stat.stat().size == 5
+        resolved_dir = fs.resolve(StandardPath('/locked_dir'))
+        assert not isinstance(resolved_dir, Absent)
+        assert resolved_dir.probe(ReadableDirectoryCapability) is Unsupported
+        assert resolved_dir.probe(WritableDirectoryCapability) is Unsupported
+    finally:
+        os.chmod(root / 'locked.infd', 0o600)
+        os.chmod(root / 'locked_dir', 0o700)
+
+
+@pytest.mark.skipif(
+    os.name == 'nt' or os.geteuid() == 0 or not getattr(os, 'O_PATH', 0),
+    reason='POSIX O_PATH 权限语义',
+)
+def test_posix_o_path_fallback_for_unreadable_root_and_intermediate_dir(tmp_path: Path) -> None:
+    locked_root = tmp_path / 'locked_root'
+    locked_root.mkdir()
+    (locked_root / 'x.infd').write_bytes(b'x')
+    os.chmod(locked_root, 0o000)
+    try:
+        root_fs = HostDirectory(locked_root)
+        root_resolved = root_fs.resolve(ROOT)
+        assert not isinstance(root_resolved, Absent)
+        assert root_resolved.probe(ReadableDirectoryCapability) is Unsupported
+        assert root_resolved.probe(WritableDirectoryCapability) is Unsupported
+    finally:
+        os.chmod(locked_root, 0o700)
+    root = tmp_path / 'root'
+    root.mkdir()
+    (root / 'exec_only').mkdir()
+    (root / 'exec_only' / 'inner.infd').write_bytes(b'x')
+    fs = HostDirectory(root)
+    os.chmod(root / 'exec_only', 0o100)
+    try:
+        resolved = fs.resolve(StandardPath('/exec_only/inner.infd'))
+        assert not isinstance(resolved, Absent)
+        assert read_file(fs, StandardPath('/exec_only/inner.infd')) == b'x'
+    finally:
+        os.chmod(root / 'exec_only', 0o700)
+
+
+def test_stat_capability_reports_measured_mtime_resolution(tmp_path: Path) -> None:
+    fs = make_fs(tmp_path)
+    create_file(fs)
+    (stat_capability,) = acquire[StatCapability](fs, FILE)
+    resolution = host_mtime_resolution_ns(tmp_path)
+    assert resolution is not None
+    assert resolution > 0
+    assert stat_capability.mtime is not None
+    assert stat_capability.mtime.resolution_ns == resolution

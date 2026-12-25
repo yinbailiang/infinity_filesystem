@@ -29,20 +29,21 @@ ADR-0001 确立了"路径与 IO 分离、挂载表路由、后端自包含"的�
 | 1 | 能力 = 绑定路径的不透明句柄，`kind: str` 为分类标识；`with` 进入取得处理器，处理器方法即 API | 资源生命周期显式；类型与运行时一致 |
 | 2 | 能力按操作正交拆分：读 / 写 / 截断 / 定位 / 同步 / 权限各自独立，互不继承 | 最小权限可授予；后端可只实现子集 |
 | 3 | `@capability` 从返回注解推断目标类型，`FileSystemMixin` 按子类收集 `_handlers` | 注册无需集中清单；新增能力只改一个文件 |
-| 4 | 探测结果为四态 `Known` / `Unknown` / `Unsupported` / `Absent`；“未注册 handler” = `Unknown`，handler 明确拒绝 = `Unsupported`，获取时分别抛 `InfFsUnknownCapabilityError` / `InfFsUnsupportedCapabilityError` | 区分“没实现”与“刻意不支持”；探测不抛路径异常 |
+| 4 | 路径轴与能力轴分离：`resolve` 返回 `File` 或 `Absent(error)`；`File.probe` 永不抛异常，返回能力对象 / `Unknown`（后端不认识）/ `Unsupported`（知道但不支持，含类型不匹配、只读挂载、策略拒绝、权限不足）；`acquire` 将 `Unknown` / `Unsupported` 映射为 `InfFsUnknownCapabilityError` / `InfFsUnsupportedCapabilityError` | 区分路径失败与能力不支持；探测是总函数，调用方无需用异常控制流 |
 | 5 | `acquire` DSL 由 `GenericFunctional` 承载“调用后返回能力元组”的类型外形；运行期 `__class_getitem__` 构造获取函数，类型层的 `__class_getitem__` 仅存在于 `TYPE_CHECKING` | 保持 `acquire[A, B](fs, path)` 的类型推导；获取逻辑只存在一处 |
-| 6 | `acquire` 只探测并返回能力元组，不激活资源；生命周期由 `with capability as handler` 管理 | 获取与激活分离；失败时无需回滚未激活的能力 |
-| 7 | 处理器契约统一为 `open()` / `close()`；能力 `__enter__` 返回处理器，`__exit__` 关闭处理器（幂等） | 句柄不再依赖 GC；无资源能力为 no-op |
-| 8 | 宿主文件能力持有 fd（fd→inode 语义）；目录能力按路径操作 | rename/unlink 后旧句柄仍可读写；目录删除自然得到 `Absent`/`NotFound` |
+| 6 | `acquire` 只探测并返回能力元组，不进入处理器；handler 生命周期由 `with capability as handler` 管理；POSIX Host 在 `resolve`/File 层按 `open` 范式固定 fd | 获取与激活分离；fd 语义与 Linux 一致；失败时无需回滚未激活的能力 |
+| 7 | 生命周期由能力管理：`__enter__` 激活资源并返回处理器，`__exit__` 释放；处理器协议只声明操作、不暴露 `close()`；`__exit__` 使用可选异常参数与 `types.TracebackType`，兼容 `AbstractContextManager` / `ExitStack` | 资源归属唯一；不再依赖 GC；标准上下文管理设施可直接使用 |
+| 8 | POSIX Host 持有根 dirfd，按分量用 `dir_fd`/`openat` 语义解析；`File` 获取时即持有 fd（fd→inode 语义），文件与目录能力均基于 fd/目录 fd 操作；非 dirfd 平台回退路径实现 | rename/unlink 后旧句柄仍可读写；目录删除自然得到 `Absent`/`NotFound`；路径解析收容不依赖宿主路径重解析 |
 | 9 | 持久化契约显式化：写入 flush 到内核；`SyncCapability` 获取时绑定 fd | 文件 `fsync` 数据+元数据，目录 `fsync` 目录项；改名不影响 sync 目标 |
 | 10 | `replace` = 临时文件 `fsync` → `rename` → 父目录 `fsync` | 原子且持久，崩溃后不丢条目 |
 | 11 | POSIX 权限拆成 `PosixModeReadCapability` / `PosixModeWriteCapability`；ACL 读写另成一对面 | 权限描述符异构（`int mode` 与 DACL/SDDL），不可硬统一 |
 | 12 | 宿主在能力获取点按真实权限校验（`os.access`、`open` 失败映射） | 对齐 `open(2)` 的 `EACCES` 语义；Windows 明确返回 `Unsupported` |
 | 13 | 名称语义集中为 `NameSemantics` 预设，宿主用临时探针实测大小写敏感 | Windows/macOS 语义显式化，路径校验与后端行为一致 |
 | 14 | 挂载即能力：`MountTable` 不提供公开 `mount()`，只通过 `WritableMountCapability` 变更；挂载时用 visited 集合拒绝直接/间接挂载环 | 持有能力才持有权限；只读挂载在获取写类能力时拒绝 |
-| 15 | 策略层（`PolicyFileSystem`）在获取点做衰减，不是安全沙盒；拒绝在 `probe` 中以 `Unsupported` 表达 | 防误用与最小权限；不泄露“路径不存在”与“策略拒绝”的区别；持有被包装后端引用即可绕过，同 ADR-0001 |
+| 15 | 策略层（`PolicyFileSystem`）在获取点做衰减，不是安全沙盒；拒绝在 `probe` 中以 `Unsupported` 表达；规则匹配基于 `File.canonical_path` 与 `File.name_semantics` | 防误用与最小权限；符号链接别名与大小写/Unicode 等价路径按同一资源授权；持有被包装后端引用即可绕过，同 ADR-0001 |
 | 16 | 包布局：一个文件夹就是一个命名空间，包内直接模块的名字扁平导出；子包只作为命名空间暴露 | 导出规则唯一；`__all__` 维护量最小 |
 | 17 | 删除 `fuse/`、`sqlite.py`、`overlay.py` 及其测试 | FUSE 属外部适配器；SQLite/Overlay 不再作为本库后端承诺 |
+| 18 | 时钟统一为 Unix 纪元 UTC 墙上时钟：`MemoryFileSystem` 以 `datetime.now(UTC)` 产生微秒粒度 `mtime_ns`（`resolution_ns=1_000`），删除 `LOGICAL` 时钟语义 | 与 Host 共享同一时间基准与缓存失效语义；不维护两套时钟系统 |
 
 ## 1. 能力模型
 
@@ -51,16 +52,21 @@ ADR-0001 确立了"路径与 IO 分离、挂载表路由、后端自包含"的�
 ```python
 class ReadableFileCapability(Capability):
     kind: ClassVar[str] = 'readable-file'
-    owner: object  # 节点标识，用于 Cursor 归属校验
+
+    @property
+    def pos(self) -> int: ...
 
     def __enter__(self) -> ReadableFileHandler: ...
-    def __exit__(self, *exc: object) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
-class ReadableFileHandler:
-    def open(self) -> None: ...
-    def readinto(self, cursor: Cursor, buffer: Buffer) -> int: ...
-    def close(self) -> None: ...
+class ReadableFileHandler(CapabilityHandler, Protocol):
+    def readinto(self, buffer: Buffer) -> int: ...
 ```
 
 - 处理器方法即 API：调用方 `with capability as handler` 后直接调 `handler.readinto`，
@@ -85,33 +91,38 @@ InfFsError
 ```
 
 - `Absent` 表示**路径轴否定**，`error` 必填且限定为路径族或访问族异常；
-- `Unsupported` 表示**能力轴否定**，可携带 handler 的原始异常（如只读、策略拒绝）；
-- `Unknown` 表示**能力轴无信息**（未注册 handler），零字段，不带原因。
+- `Unsupported` 表示**能力轴否定**（类型不匹配、只读挂载、策略拒绝、权限不足），零字段，不携带原因；
+- `Unknown` 表示**能力轴无信息**（后端不认识该能力），零字段，不带原因。
 
 ## 2. 探测与获取
 
 ```python
-probe = fs.probe_capability(path, ReadableFileCapability)
-match probe:
-    case Known(capability):
-        ...
-    case Unsupported():
-        ...  # 后端明确不支持
-    case Absent():
-        ...  # 路径不存在 / 不是目录 / 非法路径
-    case Unknown():
-        ...  # 没有信息，不等同于不支持
+resolved = fs.resolve(path)
+if isinstance(resolved, Absent):
+    ...  # 路径不存在 / 非法 / 越界 / 无权限（error 携带原因）
+else:
+    probe = resolved.probe(ReadableFileCapability)
+    if probe is Unsupported:
+        ...  # 后端明确不支持（含类型不匹配、只读、策略/权限拒绝）
+    elif probe is Unknown:
+        ...  # 后端不认识该能力，不等同于不支持
+    else:
+        ...  # probe 是能力对象
 ```
 
-- `probe` 捕获 `InfFsUnsupportedCapabilityError` → `Unsupported`；路径类异常 → `Absent`；
-- `acquire` 失败直接抛异常，不做四态封装；返回 `tuple[*Capabilities]`，不进入能力；
-  `with capability as handler` 才激活资源；
-- handler 由 `@capability` 标注返回类型后自动注册，子类继承父类 handler。
+- `File` 还提供 `canonical_path`（后端解析符号链接等别名后的规范路径）与
+  `name_semantics`（后端名称折叠语义）；组合层据此对真实资源授权；
+- `probe` 是能力轴探测且**永不抛异常**：只返回能力对象、`Unsupported` 或 `Unknown`；
+  路径轴失败只通过 `resolve` 的 `Absent` 表达；
+- `acquire` 失败直接抛异常：路径错误抛 `Absent.error`，`Unknown` / `Unsupported` 分别抛
+  `InfFsUnknownCapabilityError` / `InfFsUnsupportedCapabilityError`；返回 `tuple[*Capabilities]`，
+  不进入能力；`with capability as handler` 才激活资源。
 
 ## 3. 生命周期与持久化
 
-- 处理器在 `open()` 中激活资源，`close()` 释放且幂等；`with capability as handler`
-  退出时关闭；
+- 能力在 `__enter__` 中激活资源并返回处理器，`__exit__` 释放内部资源；处理器协议只声明操作，
+  不暴露 `close()`（具体后端内部句柄不由调用方关闭）；Posix Host 的 File 在 `resolve`
+  时已打开 fd，能力处理器共享该 fd，处理器退出不关闭底层节点 fd；
 - `acquire` 只返回能力元组；激活发生在 `with` 进入时。跨作用域持有时用标准库
   `ExitStack.enter_context(capability)`；`acquire_at` 返回单个能力；
 - 打开文件的位置统一由显式 `Cursor(owner, position)` 承载，处理器只维护位置；
@@ -119,7 +130,10 @@ match probe:
 - `SyncCapability` 的处理器在进入时打开并持有 fd：文件 `fsync`（数据+元数据），
   目录 `fsync`（目录项变更）；`os.access` 只读不成立时回退 `O_WRONLY`，只写文件也可同步；
 - Windows 不支持目录 `fsync`，对应获取返回 `Unsupported`；
-- 内存后端没有持久层，`sync()` 为 no-op（写入即时一致）。
+- 内存后端没有持久层，`sync()` 为 no-op（写入即时一致）；句柄遵循 POSIX 语义：
+  文件 unlink/rename 覆盖后旧能力继续操作原节点；已获取的目录能力在 rmdir/rename
+  覆盖后仍可 stat，枚举返回空（已删除空目录 fd 的 EOF 语义），但目录变更返回 `NotFound`；
+  mtime 与 Host 一样使用 Unix 纪元 UTC 墙上时钟（`datetime` 微秒精度，`mtime_ns` 为整数纳秒）。
 
 ## 4. 权限
 
@@ -134,10 +148,14 @@ match probe:
 
 - `openfs`：`io.RawIOBase` 适配器，`OpenMode` 覆盖读/写/创建/截断/追加/排他；
   `flush()`/`close()` 会调用 `sync()` 并关闭全部能力；
-- `walk` / `acquire_at`：基于能力探测的递归遍历，跳过不可读目录并可回调；
+- `walk` / `acquire_at`：基于能力探测的递归遍历，跳过不可读目录并可回调；跳过原因
+  为 `absent` / `denied` / `unknown` / `unsupported`，运行期进入或枚举遇到失效/拒绝
+  目录时也统一转为对应跳过原因；
 - `chunks`：`read_chunks` / `read_all` / `write_all`，流式原语之上提供"读到底"；
-- `MountTable`：最长前缀路由、合成虚拟目录、只读挂载拦截；
-- `PolicyFileSystem`：按顺序匹配 glob 规则，默认拒绝。
+- `MountTable`：最长前缀路由、合成虚拟目录、只读挂载拦截；规范路径在挂载前缀下合成；
+- `HostDirectory`：POSIX 平台驱动位于 `_host_posix.py`，非 dirfd 路径回退位于
+  `_host_path.py`；共享节点能力包装在 `_host_common.py`；
+- `PolicyFileSystem`：按顺序匹配 glob 规则（使用规范路径与后端名称语义），默认拒绝。
 
 ## 6. 包布局
 

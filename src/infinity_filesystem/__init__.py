@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from . import filesystem
-from .environment import host_case_sensitive, host_names, is_windows
+from .environment import host_case_sensitive, host_mtime_resolution_ns, host_names, is_windows
 from .errors import (
     InfFsAccessError,
     InfFsAlreadyExistsError,
@@ -56,6 +56,7 @@ __all__ = [
     'StandardPath',
     'filesystem',
     'host_case_sensitive',
+    'host_mtime_resolution_ns',
     'host_names',
     'is_valid_posix_path',
     'is_windows',

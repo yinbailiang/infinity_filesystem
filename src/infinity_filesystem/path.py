@@ -256,6 +256,10 @@ class StandardPath:
     def match(self, pattern: str) -> bool:
         return self._path.match(pattern)
 
+    def full_match(self, pattern: str) -> bool:
+        """路径是否完整匹配 glob 模式（支持 ``*`` / ``**``）。"""
+        return self._path.full_match(pattern)
+
     def is_absolute(self) -> bool:
         return self._path.is_absolute()
 

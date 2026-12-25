@@ -15,7 +15,7 @@ def test_root_flattens_direct_modules() -> None:
     assert root.StandardPath is path.StandardPath
     assert root.InfFsError is errors.InfFsError
     assert root.filesystem is fs
-    assert {'filesystem', 'StandardPath', 'InfFsError', 'host_names'} <= set(root.__all__)
+    assert {'filesystem', 'StandardPath', 'InfFsError', 'host_mtime_resolution_ns', 'host_names'} <= set(root.__all__)
 
 
 def test_filesystem_flattens_own_modules() -> None:
@@ -29,6 +29,7 @@ def test_nested_packages_are_namespaces_flat_inside() -> None:
     assert fs.capabilities.FileInfo is FileInfo
     assert {'HostDirectory', 'MemoryFileSystem', 'MountTable', 'PolicyFileSystem'} <= set(fs.backend.__all__)
     assert {'FileInfo', 'ReadableFileCapability', 'PosixModeWriteCapability'} <= set(fs.capabilities.__all__)
+    assert {'KNOWN_CAPABILITIES', 'is_known_capability'} <= set(fs.capabilities.__all__)
 
 
 def test_namespace_all_resolves() -> None:

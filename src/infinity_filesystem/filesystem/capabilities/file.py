@@ -1,23 +1,22 @@
 """文件内容能力：不透明句柄 + 处理器协议，读写等能力相互正交。
 
-句柄携带元数据 ``root``（本次解析的 file 对象）与 ``pos`` 当前位置；操作全部在
-处理器协议上：
+句柄携带元数据 ``pos``（当前读写位置）；操作全部在处理器协议上：
 
 - ``ReadableFileHandler.readinto(buffer) -> int``
 - ``WritableFileHandler.write(data) -> int`` / ``append(data) -> int``
 - ``SeekableFileHandler.seek(offset, whence) -> int`` / ``tell() -> int``
 - ``TruncateFileHandler.truncate(size) -> None``
 
-处理器协议只声明操作签名；后端实现能力接口时负责在 ``with`` 进入时激活资源、
-退出时释放。
+处理器协议只声明操作签名，不暴露 ``close()``；资源生命周期由能力的
+``__enter__`` / ``__exit__`` 管理。
 """
 
 from abc import abstractmethod
 from collections.abc import Buffer
-from inspect import Traceback
+from types import TracebackType
 from typing import ClassVar, Protocol, runtime_checkable
 
-from ..protocol import Capability, CapabilityHandler, File
+from ..protocol import Capability, CapabilityHandler
 
 __all__ = [
     'ReadableFileCapability',
@@ -33,21 +32,15 @@ __all__ = [
 
 @runtime_checkable
 class ReadableFileHandler(CapabilityHandler, Protocol):
-    """文件读处理器；``readinto(buffer)`` 读入 buffer 并推进 ``pos``，``close()`` 幂等。"""
+    """文件读处理器；``readinto(buffer)`` 读入 buffer 并推进 ``pos``。"""
 
     def readinto(self, buffer: Buffer) -> int: ...
 
-    def close(self) -> None: ...
-
 
 class ReadableFileCapability(Capability):
-    """绑定 ``root`` file 的读能力；元数据：``root`` / ``pos``。"""
+    """文件读能力；元数据：``pos``。"""
 
     kind: ClassVar[str] = 'readable-file'
-
-    @property
-    @abstractmethod
-    def root(self) -> File: ...
 
     @property
     @abstractmethod
@@ -57,7 +50,12 @@ class ReadableFileCapability(Capability):
     def __enter__(self) -> ReadableFileHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -70,13 +68,9 @@ class WritableFileHandler(CapabilityHandler, Protocol):
 
 
 class WritableFileCapability(Capability):
-    """绑定 ``root`` file 的写能力；与读能力正交。"""
+    """文件写能力；元数据：``pos``；与读能力正交。"""
 
     kind: ClassVar[str] = 'writable-file'
-
-    @property
-    @abstractmethod
-    def root(self) -> File: ...
 
     @property
     @abstractmethod
@@ -86,7 +80,12 @@ class WritableFileCapability(Capability):
     def __enter__(self) -> WritableFileHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -99,13 +98,9 @@ class SeekableFileHandler(CapabilityHandler, Protocol):
 
 
 class SeekableFileCapability(Capability):
-    """可定位能力；缺少它只表示不能从外部改位置。"""
+    """可定位能力；元数据：``pos``；缺少它只表示不能从外部改位置。"""
 
     kind: ClassVar[str] = 'seekable-file'
-
-    @property
-    @abstractmethod
-    def root(self) -> File: ...
 
     @property
     @abstractmethod
@@ -115,7 +110,12 @@ class SeekableFileCapability(Capability):
     def __enter__(self) -> SeekableFileHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -126,13 +126,9 @@ class TruncateFileHandler(CapabilityHandler, Protocol):
 
 
 class TruncateFileCapability(Capability):
-    """绑定 ``root`` file 的截断能力；要求文件可写。"""
+    """文件截断能力；元数据：``pos``；要求文件可写。"""
 
     kind: ClassVar[str] = 'truncate-file'
-
-    @property
-    @abstractmethod
-    def root(self) -> File: ...
 
     @property
     @abstractmethod
@@ -142,4 +138,9 @@ class TruncateFileCapability(Capability):
     def __enter__(self) -> TruncateFileHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...

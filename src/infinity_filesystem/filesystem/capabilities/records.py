@@ -7,10 +7,9 @@ __all__ = ['ClockKind', 'FileInfo', 'FileKind', 'MtimeInfo']
 
 
 class ClockKind(StrEnum):
-    """mtime 的时钟来源；``LOGICAL`` 不能当作墙上时间使用。"""
+    """mtime 的时钟来源；提供时间戳的后端都使用 Unix 纪元 UTC 墙上时钟。"""
 
     WALL = 'wall'
-    LOGICAL = 'logical'
     UNKNOWN = 'unknown'
 
 

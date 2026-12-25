@@ -5,11 +5,14 @@ from __future__ import annotations
 import inspect
 import io
 from collections.abc import Buffer
-from inspect import Traceback
+from types import TracebackType
 from typing import TypeForm
 
+from infinity_filesystem import StandardPath
 from infinity_filesystem.filesystem import Unknown, Unsupported
 from infinity_filesystem.filesystem.capabilities import (
+    POSIX_NAMES,
+    NameSemantics,
     ReadableFileCapability,
     ReadableFileHandler,
     SeekableFileCapability,
@@ -23,9 +26,17 @@ from infinity_filesystem.filesystem.protocol import Capability
 
 
 class FakeFile:
-    """能力 root 的最小 file 形状：携带可变 ``f_pos``。"""
+    """处理器实现的内部 file 形状：携带可变位置。"""
 
     f_pos: int = 0
+
+    @property
+    def canonical_path(self) -> StandardPath:
+        return StandardPath('/fake')
+
+    @property
+    def name_semantics(self) -> NameSemantics:
+        return POSIX_NAMES
 
     def probe[CapabilityType: Capability](
         self, capability: TypeForm[CapabilityType]
@@ -105,15 +116,11 @@ class RecordingHandler:
 
 
 class _ConcreteFileCapability:
-    """后端实现共享的 root / pos 与生命周期。"""
+    """后端实现共享的 ``pos`` 元数据与生命周期。"""
 
     def __init__(self, handler: RecordingHandler, root: FakeFile) -> None:
         self._handler = handler
         self._root = root
-
-    @property
-    def root(self) -> FakeFile:
-        return self._root
 
     @property
     def pos(self) -> int:
@@ -123,7 +130,12 @@ class _ConcreteFileCapability:
         self._handler.open()
         return self._handler
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self._handler.close()
 
 
@@ -148,7 +160,7 @@ def test_readable_file_delegates_to_handler() -> None:
     handler = RecordingHandler(root)
     capability = ConcreteReadableFile(handler, root)
     assert capability.kind == 'readable-file'
-    assert capability.root is root
+    assert not hasattr(capability, 'root')
     assert capability.pos == 0
     with capability as readable:
         assert readable is handler
@@ -210,6 +222,11 @@ def test_handler_protocols_are_runtime_checkable() -> None:
     assert isinstance(handler, SeekableFileHandler)
     assert isinstance(handler, TruncateFileHandler)
     assert not isinstance(object(), ReadableFileHandler)
+
+
+def test_handler_protocols_do_not_expose_close() -> None:
+    protocols = (ReadableFileHandler, WritableFileHandler, SeekableFileHandler, TruncateFileHandler)
+    assert all(not hasattr(protocol, 'close') for protocol in protocols)
 
 
 def test_capability_interfaces_are_abstract_and_orthogonal() -> None:

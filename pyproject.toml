@@ -82,6 +82,13 @@ indent-style = "space"
 quote-style = "single"
 line-ending = "lf"
 
+[tool.coverage.run]
+# 平台驱动仅在对应平台可执行；行为由各平台 CI 的 host 测试直接验证。
+omit = [
+    "*_host_path.py",
+    "*_host_posix.py",
+]
+
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.15"

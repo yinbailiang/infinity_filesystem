@@ -2,22 +2,22 @@
 
 - 路由：按路径做最长前缀匹配，命中后剥离挂载点，后端只看到自己的根内路径；
 - 虚拟目录：``/``、挂载点祖先由挂载表合成；已挂载目录会把子挂载点合并进枚举；
-- 只读挂载：写类能力在获取时抛 ``InfFsReadOnlyError``；
+- 只读挂载：写类能力在 ``probe`` 返回 ``Unsupported``（``acquire`` 抛 ``InfFsUnsupportedCapabilityError``）；
 - 挂载与卸载只能通过 ``WritableMountCapability`` 完成，挂载表不提供公开 ``mount()``。
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from inspect import Traceback
-from typing import TypeForm, cast
+from types import TracebackType
+from typing import Any, TypeForm, cast
 
 from ...errors import (
+    InfFsError,
     InfFsInvalidPathError,
     InfFsMountConflictError,
     InfFsMountNotFoundError,
-    InfFsReadOnlyError,
 )
 from ...path import StandardPath
 from ..capabilities import (
@@ -36,13 +36,118 @@ from ..capabilities import (
     StatHandler,
     WritableMountCapability,
     WritableMountHandler,
+    is_known_capability,
     is_write_capability,
 )
-from ..protocol import Absent, Capability, File, FileSystem, Resolved, Unknown, Unsupported
+from ..protocol import Absent, Capability, CapabilityHandler, File, FileSystem, Resolved, Unknown, Unsupported
 
 __all__ = ['MountTable']
 
 ROOT = StandardPath('/')
+
+type _MountEntryProvider = Callable[[StandardPath], tuple[MountEntry, ...]]
+type _ChildNameProvider = Callable[[StandardPath], tuple[str, ...]]
+type _MountOperation = Callable[[StandardPath, str, FileSystem, bool], None]
+type _UnmountOperation = Callable[[StandardPath, str], None]
+
+type _CapabilityProxyFactory = Callable[[Capability, StandardPath], Capability]
+
+_capability_proxy_factories: dict[type[Capability], _CapabilityProxyFactory] = {}
+
+
+def _relocate_error(exc: InfFsError, mount_path: StandardPath) -> InfFsError:
+    path = exc.path
+    if path is None or not path.is_absolute():
+        return exc
+    relocated = mount_path if path == ROOT else mount_path / path.relative_to(ROOT)
+    return exc.with_path(relocated)
+
+
+class _RemappingHandler:
+    """处理器代理：把后端本地路径错误改写为命名空间路径。"""
+
+    __slots__ = ('_handler', '_mount_path')
+
+    def __init__(self, handler: CapabilityHandler, mount_path: StandardPath) -> None:
+        self._handler = handler
+        self._mount_path = mount_path
+
+    def __getattr__(self, name: str) -> Any:
+        attribute: Any = getattr(self._handler, name)
+        if not callable(attribute):
+            return attribute
+
+        def invoke(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return attribute(*args, **kwargs)
+            except InfFsError as exc:
+                raise _relocate_error(exc, self._mount_path) from exc
+
+        return invoke
+
+
+def _proxy_init(self: Any, capability: Capability, mount_path: StandardPath) -> None:
+    self._capability_proxy_target = capability
+    self._capability_proxy_path = mount_path
+
+
+def _proxy_enter(self: Any) -> _RemappingHandler:
+    target = cast(Capability, self._capability_proxy_target)
+    mount_path = cast(StandardPath, self._capability_proxy_path)
+    try:
+        handler = target.__enter__()
+    except InfFsError as exc:
+        raise _relocate_error(exc, mount_path) from exc
+    return _RemappingHandler(handler, mount_path)
+
+
+def _proxy_exit(
+    self: Any,
+    exc_type: type[BaseException] | None,
+    exc: BaseException | None,
+    tb: TracebackType | None,
+) -> None:
+    self._capability_proxy_target.__exit__(exc_type, exc, tb)
+
+
+def _delegated_property(name: str) -> property:
+    def getter(self: Any) -> Any:
+        return getattr(self._capability_proxy_target, name)
+
+    return property(getter)
+
+
+def _proxy_factory(base: type[Capability]) -> _CapabilityProxyFactory:
+    factory = _capability_proxy_factories.get(base)
+    if factory is not None:
+        return factory
+    namespace: dict[str, Any] = {
+        '__init__': _proxy_init,
+        '__enter__': _proxy_enter,
+        '__exit__': _proxy_exit,
+    }
+    for klass in base.__mro__:
+        for name, member in vars(klass).items():
+            if isinstance(member, property) and name not in namespace:
+                namespace[name] = _delegated_property(name)
+    factory = cast(_CapabilityProxyFactory, type(f'_{base.__name__}Remapped', (base,), namespace))
+    _capability_proxy_factories[base] = factory
+    return factory
+
+
+def _remap_capability[CapabilityType: Capability](
+    capability: CapabilityType, mount_path: StandardPath
+) -> CapabilityType:
+    factory = _proxy_factory(type(capability))
+    return cast(CapabilityType, factory(capability, mount_path))
+
+
+def _remap_probe[CapabilityType: Capability](
+    probed: CapabilityType | Unsupported | Unknown, mount_path: StandardPath
+) -> CapabilityType | Unsupported | Unknown:
+    if probed is Unsupported or probed is Unknown:
+        return probed
+    return _remap_capability(cast(CapabilityType, probed), mount_path)
 
 
 @dataclass(frozen=True)
@@ -87,7 +192,12 @@ class _MergedDirectoryCapability(ReadableDirectoryCapability):
             self._entered_inner = self._inner
         return _MergedDirectoryHandler(inner_handler, self._child_names)
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         inner = self._entered_inner
         self._entered_inner = None
         if inner is not None:
@@ -95,36 +205,52 @@ class _MergedDirectoryCapability(ReadableDirectoryCapability):
 
 
 class _TableReadableMountCapability(ReadableMountCapability):
-    def __init__(self, table: MountTable, path: StandardPath) -> None:
-        self._table = table
+    def __init__(self, entries_for: _MountEntryProvider, path: StandardPath) -> None:
+        self._entries_for = entries_for
         self._path = path
 
     def __enter__(self) -> ReadableMountHandler:
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         return None
 
     def mounts(self) -> Iterator[MountEntry]:
-        return iter(self._table.mount_entries(self._path))
+        return iter(self._entries_for(self._path))
 
 
 class _TableWritableMountCapability(WritableMountCapability):
-    def __init__(self, table: MountTable, path: StandardPath) -> None:
-        self._table = table
+    def __init__(
+        self,
+        mount_operation: _MountOperation,
+        unmount_operation: _UnmountOperation,
+        path: StandardPath,
+    ) -> None:
+        self._mount_operation = mount_operation
+        self._unmount_operation = unmount_operation
         self._path = path
 
     def __enter__(self) -> WritableMountHandler:
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         return None
 
     def mount(self, name: str, filesystem: FileSystem, readonly: bool) -> None:
-        self._table.mount_child(self._path, name, filesystem, readonly)
+        self._mount_operation(self._path, name, filesystem, readonly)
 
     def unmount(self, name: str) -> None:
-        self._table.unmount_child(self._path, name)
+        self._unmount_operation(self._path, name)
 
 
 class _VirtualStatCapability(StatCapability):
@@ -138,7 +264,12 @@ class _VirtualStatCapability(StatCapability):
     def __enter__(self) -> StatHandler:
         return self
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         return None
 
     def stat(self) -> FileInfo:
@@ -148,12 +279,30 @@ class _VirtualStatCapability(StatCapability):
 class _VirtualFile:
     """挂载表合成的虚拟目录节点。"""
 
-    __slots__ = ('_path', '_table', 'f_pos')
+    __slots__ = ('_child_names', '_entries_for', '_mount_operation', '_path', '_unmount_operation')
 
-    def __init__(self, table: MountTable, path: StandardPath) -> None:
-        self._table = table
+    def __init__(
+        self,
+        path: StandardPath,
+        *,
+        child_names: _ChildNameProvider,
+        entries_for: _MountEntryProvider,
+        mount_operation: _MountOperation,
+        unmount_operation: _UnmountOperation,
+    ) -> None:
         self._path = path
-        self.f_pos = 0
+        self._child_names = child_names
+        self._entries_for = entries_for
+        self._mount_operation = mount_operation
+        self._unmount_operation = unmount_operation
+
+    @property
+    def canonical_path(self) -> StandardPath:
+        return self._path
+
+    @property
+    def name_semantics(self) -> NameSemantics:
+        return POSIX_NAMES
 
     def probe[CapabilityType: Capability](
         self, capability: TypeForm[CapabilityType]
@@ -162,57 +311,91 @@ class _VirtualFile:
         if cap is StatCapability:
             return cast(CapabilityType, _VirtualStatCapability(self._path))
         if cap is ReadableDirectoryCapability:
-            child_names = self._table.virtual_child_names(self._path)
-            return cast(CapabilityType, _MergedDirectoryCapability(None, child_names))
+            return cast(CapabilityType, _MergedDirectoryCapability(None, self._child_names(self._path)))
         if cap is ReadableMountCapability:
-            return cast(CapabilityType, _TableReadableMountCapability(self._table, self._path))
+            return cast(CapabilityType, _TableReadableMountCapability(self._entries_for, self._path))
         if cap is WritableMountCapability:
-            return cast(CapabilityType, _TableWritableMountCapability(self._table, self._path))
-        return Unsupported
+            return cast(
+                CapabilityType,
+                _TableWritableMountCapability(self._mount_operation, self._unmount_operation, self._path),
+            )
+        if is_known_capability(cap):
+            return Unsupported
+        return Unknown
 
 
 class _MountedFile:
     """把挂载表路径映射到后端 file，并在探测处处理只读与子挂载合并。"""
 
-    __slots__ = ('_inner', '_mount', '_mount_path', '_path', '_table', 'f_pos')
+    __slots__ = (
+        '_child_names',
+        '_entries_for',
+        '_inner',
+        '_mount',
+        '_mount_operation',
+        '_mount_path',
+        '_path',
+        '_unmount_operation',
+    )
 
     def __init__(
         self,
-        table: MountTable,
         path: StandardPath,
         mount_path: StandardPath,
         mount: _Mount,
         inner: File,
+        *,
+        child_names: _ChildNameProvider,
+        entries_for: _MountEntryProvider,
+        mount_operation: _MountOperation,
+        unmount_operation: _UnmountOperation,
     ) -> None:
-        self._table = table
         self._path = path
         self._mount_path = mount_path
         self._mount = mount
         self._inner = inner
-        self.f_pos = inner.f_pos
+        self._child_names = child_names
+        self._entries_for = entries_for
+        self._mount_operation = mount_operation
+        self._unmount_operation = unmount_operation
+
+    @property
+    def canonical_path(self) -> StandardPath:
+        inner = self._inner.canonical_path
+        if inner == ROOT:
+            return self._mount_path
+        return self._mount_path / inner.relative_to(ROOT)
+
+    @property
+    def name_semantics(self) -> NameSemantics:
+        return self._inner.name_semantics
 
     def probe[CapabilityType: Capability](
         self, capability: TypeForm[CapabilityType]
     ) -> CapabilityType | Unsupported | Unknown:
         cap = cast(type[Capability], capability)
         if is_write_capability(cap) and self._mount.readonly:
-            raise InfFsReadOnlyError('只读挂载拒绝写能力', path=self._path)
+            return Unsupported
         if cap is ReadableMountCapability or cap is WritableMountCapability:
             if self._path == self._mount_path:
                 if cap is ReadableMountCapability:
-                    return cast(CapabilityType, _TableReadableMountCapability(self._table, self._path))
-                return cast(CapabilityType, _TableWritableMountCapability(self._table, self._path))
-            return self._inner.probe(capability)
+                    return cast(CapabilityType, _TableReadableMountCapability(self._entries_for, self._path))
+                return cast(
+                    CapabilityType,
+                    _TableWritableMountCapability(self._mount_operation, self._unmount_operation, self._path),
+                )
+            return _remap_probe(self._inner.probe(capability), self._mount_path)
         if cap is ReadableDirectoryCapability:
-            child_names = self._table.direct_child_mount_names(self._path)
+            child_names = self._child_names(self._path)
             probed = self._inner.probe(capability)
             if not child_names:
-                return probed
+                return _remap_probe(probed, self._mount_path)
             inner_capability = (
                 None if probed is Unknown or probed is Unsupported else cast(ReadableDirectoryCapability, probed)
             )
-            return cast(CapabilityType, _MergedDirectoryCapability(inner_capability, child_names))
-        return self._inner.probe(capability)
+            merged = _MergedDirectoryCapability(inner_capability, child_names)
+            return cast(CapabilityType, _remap_capability(merged, self._mount_path))
+        return _remap_probe(self._inner.probe(capability), self._mount_path)
 
 
 class MountTable:
@@ -245,7 +428,7 @@ class MountTable:
             return True
         return any(mounted != path and mounted.is_relative_to(path) for mounted in self._mounts)
 
-    def virtual_child_names(self, path: StandardPath) -> tuple[str, ...]:
+    def _virtual_child_names(self, path: StandardPath) -> tuple[str, ...]:
         names: set[str] = set()
         for mounted in self._mounts:
             if mounted != path and mounted.is_relative_to(path):
@@ -255,11 +438,11 @@ class MountTable:
                     names.add(parts[0])
         return tuple(sorted(names))
 
-    def direct_child_mount_names(self, path: StandardPath) -> tuple[str, ...]:
+    def _direct_child_mount_names(self, path: StandardPath) -> tuple[str, ...]:
         names = {mounted.name for mounted in self._mounts if mounted.parent == path and mounted != path}
         return tuple(sorted(names))
 
-    def mount_entries(self, path: StandardPath) -> tuple[MountEntry, ...]:
+    def _mount_entries(self, path: StandardPath) -> tuple[MountEntry, ...]:
         entries = [
             MountEntry(path=mounted, readonly=mount.readonly)
             for mounted, mount in self._mounts.items()
@@ -277,7 +460,7 @@ class MountTable:
                 return True
         return False
 
-    def mount_child(self, directory: StandardPath, name: str, file_system: FileSystem, readonly: bool) -> None:
+    def _mount(self, directory: StandardPath, name: str, file_system: FileSystem, readonly: bool) -> None:
         try:
             POSIX_NAMES.validate(name)
         except InfFsInvalidPathError as exc:
@@ -289,7 +472,7 @@ class MountTable:
             raise InfFsMountConflictError('挂载构成环', path=full_path)
         self._mounts[full_path] = _Mount(file_system=file_system, readonly=readonly)
 
-    def unmount_child(self, directory: StandardPath, name: str) -> None:
+    def _unmount(self, directory: StandardPath, name: str) -> None:
         try:
             POSIX_NAMES.validate(name)
         except InfFsInvalidPathError as exc:
@@ -311,8 +494,23 @@ class MountTable:
             local = ROOT if path == mount_path else StandardPath('/', path.relative_to(mount_path))
             inner = mount.file_system.resolve(local)
             if isinstance(inner, Absent):
-                return inner
-            return _MountedFile(self, path, mount_path, mount, inner)
+                return Absent(inner.error.with_path(path))
+            return _MountedFile(
+                path,
+                mount_path,
+                mount,
+                inner,
+                child_names=self._direct_child_mount_names,
+                entries_for=self._mount_entries,
+                mount_operation=self._mount,
+                unmount_operation=self._unmount,
+            )
         if self._is_virtual(path):
-            return _VirtualFile(self, path)
+            return _VirtualFile(
+                path,
+                child_names=self._virtual_child_names,
+                entries_for=self._mount_entries,
+                mount_operation=self._mount,
+                unmount_operation=self._unmount,
+            )
         return Absent(InfFsMountNotFoundError('没有挂载覆盖目标路径', path=path))

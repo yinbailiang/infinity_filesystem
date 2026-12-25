@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Iterator
-from inspect import Traceback
+from types import TracebackType
 
 from infinity_filesystem.filesystem.capabilities import (
     CASEFOLD_NAMES,
@@ -72,7 +72,12 @@ class ConcreteReadableDirectory(ReadableDirectoryCapability):
         self._handler.open()
         return self._handler
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self._handler.close()
 
 
@@ -102,7 +107,12 @@ class ConcreteWritableDirectory(WritableDirectoryCapability):
         self._handler.open()
         return self._handler
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self._handler.close()
 
 

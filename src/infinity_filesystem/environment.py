@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .filesystem.capabilities import NameSemantics
 
-__all__ = ['host_case_sensitive', 'host_names', 'is_windows']
+__all__ = ['host_case_sensitive', 'host_mtime_resolution_ns', 'host_names', 'is_windows']
 
 
 def is_windows(platform: str | None = None) -> bool:
@@ -44,6 +44,54 @@ def host_case_sensitive(root: Path | str) -> bool:
         except OSError:
             return True
         return not collides
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def host_mtime_resolution_ns(root: Path | str) -> int | None:
+    """实测 ``root`` 所在宿主文件系统的 mtime 粒度（纳秒）；无法探测时为 ``None``。
+
+    临时文件设一个整秒对齐的时间戳，再按候选步长递增，第一次使
+    ``st_mtime_ns`` 发生变化的最小步长即粒度。
+    """
+    return _host_mtime_resolution_ns_cached(str(Path(root).resolve()))
+
+
+_MTIME_PROBE_BASE_NS = 1_700_000_000_000_000_000
+_MTIME_PROBE_DELTAS = (
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    2_000_000_000,
+)
+
+
+@lru_cache(maxsize=64)
+def _host_mtime_resolution_ns_cached(resolved_root: str) -> int | None:
+    try:
+        descriptor, raw = tempfile.mkstemp(prefix='.infinity-fs-mtime-probe-', dir=resolved_root)
+    except OSError:
+        return None
+    os.close(descriptor)
+    path = Path(raw)
+    try:
+        try:
+            os.utime(path, ns=(_MTIME_PROBE_BASE_NS, _MTIME_PROBE_BASE_NS))
+            stored = path.stat().st_mtime_ns
+            for delta in _MTIME_PROBE_DELTAS:
+                os.utime(path, ns=(_MTIME_PROBE_BASE_NS, _MTIME_PROBE_BASE_NS + delta))
+                if path.stat().st_mtime_ns != stored:
+                    return delta
+        except OSError:
+            return None
+        return None
     finally:
         path.unlink(missing_ok=True)
 

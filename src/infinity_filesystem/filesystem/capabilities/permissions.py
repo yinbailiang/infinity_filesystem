@@ -5,7 +5,7 @@ POSIX 的权限描述符是 ``mode``（``int``）；Windows 是 DACL（SDDL 字�
 """
 
 from abc import abstractmethod
-from inspect import Traceback
+from types import TracebackType
 from typing import ClassVar, Protocol, runtime_checkable
 
 from ..protocol import Capability, CapabilityHandler
@@ -36,7 +36,12 @@ class PosixModeReadCapability(Capability):
     def __enter__(self) -> PosixModeReadHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -53,7 +58,12 @@ class PosixModeWriteCapability(Capability):
     def __enter__(self) -> PosixModeWriteHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -70,7 +80,12 @@ class AclReadCapability(Capability):
     def __enter__(self) -> AclReadHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -87,4 +102,9 @@ class AclWriteCapability(Capability):
     def __enter__(self) -> AclWriteHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from infinity_filesystem import host_case_sensitive, host_names, is_windows
+from infinity_filesystem import host_case_sensitive, host_mtime_resolution_ns, host_names, is_windows
 from infinity_filesystem.filesystem.capabilities import (
     CASEFOLD_NAMES,
     NFD_CASEFOLD_NAMES,
@@ -49,3 +49,17 @@ def test_host_names_is_cached_per_root(tmp_path: Path) -> None:
 def test_host_names_posix_case_sensitive(tmp_path: Path) -> None:
     if host_case_sensitive(tmp_path):
         assert host_names(tmp_path) is POSIX_NAMES
+
+
+def test_host_mtime_resolution_ns_returns_positive_on_writable_root(tmp_path: Path) -> None:
+    resolution = host_mtime_resolution_ns(tmp_path)
+    assert resolution is not None
+    assert resolution > 0
+
+
+def test_host_mtime_resolution_ns_falls_back_when_missing(tmp_path: Path) -> None:
+    assert host_mtime_resolution_ns(tmp_path / 'missing') is None
+
+
+def test_host_mtime_resolution_ns_is_cached_per_root(tmp_path: Path) -> None:
+    assert host_mtime_resolution_ns(tmp_path) == host_mtime_resolution_ns(tmp_path)

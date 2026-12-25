@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 from collections.abc import Buffer, Generator
 from contextlib import contextmanager
-from inspect import Traceback
+from types import TracebackType
 from typing import TypeForm, cast
 
 import pytest
@@ -17,8 +17,10 @@ from infinity_filesystem import (
     StandardPath,
 )
 from infinity_filesystem.filesystem import (
+    Absent,
     Capability,
     File,
+    FileSystem,
     OpenMode,
     Resolved,
     Unknown,
@@ -30,11 +32,14 @@ from infinity_filesystem.filesystem import (
 )
 from infinity_filesystem.filesystem.backend import MemoryFileSystem
 from infinity_filesystem.filesystem.capabilities import (
+    POSIX_NAMES,
+    NameSemantics,
     ReadableFileCapability,
     ReadableFileHandler,
     StatCapability,
     StatHandler,
     WritableDirectoryCapability,
+    WritableFileCapability,
 )
 
 ROOT = StandardPath('/')
@@ -160,22 +165,31 @@ class InMemoryReadCapability(ReadableFileCapability):
         self._data = data
 
     @property
-    def root(self) -> File:
-        return self._root
-
-    @property
     def pos(self) -> int:
         return self._root.f_pos
 
     def __enter__(self) -> ReadableFileHandler:
         return InMemoryReadHandler(self._root, self._data)
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         return None
 
 
 class _MinimalInode:
     f_pos: int = 0
+
+    @property
+    def canonical_path(self) -> StandardPath:
+        return PATH
+
+    @property
+    def name_semantics(self) -> NameSemantics:
+        return POSIX_NAMES
 
     def probe[CapabilityType: Capability](
         self, capability: TypeForm[CapabilityType]
@@ -206,6 +220,45 @@ def test_openfs_reads_without_seek_capability() -> None:
 def test_openfs_requires_writable_capability_when_requested() -> None:
     with pytest.raises(InfFsUnknownCapabilityError):
         openfs(MinimalFileSystem(), PATH, OpenMode.READ_WRITE)
+
+
+class _NoWriteFile:
+    def __init__(self, inner: File) -> None:
+        self._inner = inner
+
+    @property
+    def canonical_path(self) -> StandardPath:
+        return self._inner.canonical_path
+
+    @property
+    def name_semantics(self) -> NameSemantics:
+        return self._inner.name_semantics
+
+    def probe[CapabilityType: Capability](
+        self, capability: TypeForm[CapabilityType]
+    ) -> CapabilityType | Unsupported | Unknown:
+        if cast(type[Capability], capability) is WritableFileCapability:
+            return Unsupported
+        return self._inner.probe(capability)
+
+
+class _NoWriteFileSystem:
+    def __init__(self, inner: FileSystem) -> None:
+        self._inner = inner
+
+    def resolve(self, path: StandardPath) -> Resolved:
+        resolved = self._inner.resolve(path)
+        if isinstance(resolved, Absent):
+            return resolved
+        return _NoWriteFile(resolved)
+
+
+def test_openfs_truncate_does_not_run_when_required_capability_missing() -> None:
+    fs = make_fs()
+    with pytest.raises(InfFsUnsupportedCapabilityError):
+        openfs(_NoWriteFileSystem(fs), PATH, OpenMode.WRITE_TRUNCATE)
+    with readable_file(fs, PATH) as readable:
+        assert read_all(readable) == b'hello'
 
 
 def test_validate_open_mode_rejects_invalid_combinations() -> None:

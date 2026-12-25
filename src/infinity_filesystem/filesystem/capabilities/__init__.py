@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .classification import WRITE_CAPABILITIES, is_write_capability
+from .classification import KNOWN_CAPABILITIES, WRITE_CAPABILITIES, is_known_capability, is_write_capability
 from .directory import (
     DirectoryEntry,
     ReadableDirectoryCapability,
@@ -44,6 +44,7 @@ from .sync import SyncCapability, SyncHandler
 
 __all__ = [
     'CASEFOLD_NAMES',
+    'KNOWN_CAPABILITIES',
     'NFD_CASEFOLD_NAMES',
     'POSIX_NAMES',
     'WINDOWS_NAMES',
@@ -83,5 +84,6 @@ __all__ = [
     'WritableFileHandler',
     'WritableMountCapability',
     'WritableMountHandler',
+    'is_known_capability',
     'is_write_capability',
 ]

@@ -1,7 +1,7 @@
 """``stat`` 能力：句柄携带 per-path 语义，处理器返回 per-call 快照。"""
 
 from abc import abstractmethod
-from inspect import Traceback
+from types import TracebackType
 from typing import ClassVar, Protocol, runtime_checkable
 
 from ..protocol import Capability, CapabilityHandler
@@ -30,4 +30,9 @@ class StatCapability(Capability):
     def __enter__(self) -> StatHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...

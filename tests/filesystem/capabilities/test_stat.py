@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from inspect import Traceback
+from types import TracebackType
 
 from infinity_filesystem.filesystem.capabilities import (
     ClockKind,
@@ -46,7 +46,12 @@ class ConcreteStat(StatCapability):
         self._handler.open()
         return self._handler
 
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self._handler.close()
 
 
@@ -65,9 +70,9 @@ def test_stat_returns_snapshot() -> None:
 def test_stat_capability_carries_per_path_semantics() -> None:
     info = FileInfo(name='a.infd', kind=FileKind.FILE)
     handler = RecordingStatHandler(info)
-    capability = ConcreteStat(handler, mtime=MtimeInfo(clock=ClockKind.LOGICAL))
+    capability = ConcreteStat(handler, mtime=MtimeInfo(clock=ClockKind.WALL))
     assert capability.mtime is not None
-    assert capability.mtime.clock is ClockKind.LOGICAL
+    assert capability.mtime.clock is ClockKind.WALL
     with capability as stat:
         assert stat.stat() == info
 

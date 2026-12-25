@@ -1,7 +1,7 @@
 """刷写能力：句柄不携额外元数据，处理器负责 ``sync()``。"""
 
 from abc import abstractmethod
-from inspect import Traceback
+from types import TracebackType
 from typing import ClassVar, Protocol, runtime_checkable
 
 from ..protocol import Capability, CapabilityHandler
@@ -25,4 +25,9 @@ class SyncCapability(Capability):
     def __enter__(self) -> SyncHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...

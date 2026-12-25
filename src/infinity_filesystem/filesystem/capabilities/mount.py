@@ -8,7 +8,7 @@
 from abc import abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass
-from inspect import Traceback
+from types import TracebackType
 from typing import ClassVar, Protocol, runtime_checkable
 
 from ...path import StandardPath
@@ -47,7 +47,12 @@ class ReadableMountCapability(Capability):
     def __enter__(self) -> ReadableMountHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -68,4 +73,9 @@ class WritableMountCapability(Capability):
     def __enter__(self) -> WritableMountHandler: ...
 
     @abstractmethod
-    def __exit__(self, exc_type: type[BaseException], exc: BaseException, tb: Traceback) -> None: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
