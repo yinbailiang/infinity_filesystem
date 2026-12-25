@@ -264,7 +264,7 @@ class PathPlatform:
         return StandardPath('/', resolved_path.relative_to(self._root_path))
 
     def _has_file_prefix(self, path: StandardPath) -> bool:
-        current = self._root_path
+        current = StandardPath('/')
         for part in path.parts[1:-1]:
             current = current / part
             native = self.native(current)
