@@ -97,7 +97,12 @@ def _host_mtime_resolution_ns_cached(resolved_root: str) -> int | None:
 
 
 def host_names(root: Path | str) -> NameSemantics:
-    """按实测语义给出 ``root`` 所在宿主文件系统的名称语义（按根缓存）。"""
+    """按实测语义给出 ``root`` 所在宿主文件系统的名称语义（按根缓存）。
+
+    Windows 返回 ``WINDOWS_NAMES``（默认 NTFS 语义；不探测按目录的大小写敏感标志与卷
+    ``$UpCase`` 版本）；非 Windows 按大小写敏感性与平台返回 POSIX / NFD_CASEFOLD / CASEFOLD
+    近似（详见 ADR-0006）。
+    """
     return _host_names_cached(str(Path(root).resolve()))
 
 

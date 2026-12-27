@@ -130,6 +130,10 @@ with mounter_capability as mounter:
   语义解析并打开节点；`resolve` 返回的 `File` 在获取时即持有 fd（对齐 Linux `open` 语义），
   后续能力共享该 fd，rename/unlink 不会使已获取的能力失效；Windows 回退路径实现。
   仍不是安全沙盒，不承诺抵御对已打开目标本身的并发替换。
+- 名称语义由 `NameSemantics` 预设描述：`POSIX_NAMES`（字节精确、大小写敏感、不归一化）、
+  `WINDOWS_NAMES`（NTFS 不归一化：NFC 与 NFD 是不同名字；逐 UTF-16 码元简单成对大写，不是
+  完整 casefold；按 255 个 UTF-16 码元与保留设备名校验）、`NFD_CASEFOLD_NAMES`（macOS 近似）、
+  `CASEFOLD_NAMES`（通用完整 casefold）；平台依据与差异见 ADR-0006。
 
 ## 遍历与流式
 

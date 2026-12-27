@@ -211,7 +211,8 @@ def test_resolve_semantics(target: SemanticTarget) -> None:
     resolved = file_system.resolve(file)
     assert not isinstance(resolved, Absent)
     assert resolved.canonical_path == file
-    assert resolved.name_semantics.fold('a.infd') == 'a.infd'
+    folded = resolved.name_semantics.fold('a.infd')
+    assert folded and resolved.name_semantics.fold(folded) == folded
     child = file_system.resolve(file / 'child')
     assert isinstance(child, Absent)
     assert isinstance(child.error, InfFsNotADirectoryError)

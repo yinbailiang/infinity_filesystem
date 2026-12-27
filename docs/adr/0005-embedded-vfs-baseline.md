@@ -25,7 +25,7 @@ SQLite 后端、`Cursor`、`Known`、`@capability`、`FileSystemMixin` 等），
 | 5 | 生命周期由能力管理：`with capability as handler` 激活并取得处理器，`__exit__` 释放；处理器协议只声明操作、不暴露 `close()`；`with` 退出后对处理器操作抛 `ValueError`，重新进入可再激活；跨作用域用 `ExitStack` | 资源归属唯一；副作用显式；Memory 与 Host 行为一致 |
 | 6 | 能力元数据（`pos` / `names` / `create_exclusive` / `mtime`）留在能力对象；**没有 `Cursor`**：同一次 `resolve` 得到的能力共享该节点的 `f_pos`，不同 `resolve` 相互独立 | 位置语义绑定对象身份而非调用参数 |
 | 7 | 探测与获取：`File.probe(Cap)` 永不抛异常，返回能力对象 / `Unknown`（后端不认识）/ `Unsupported`（知道但不支持：类型不匹配、只读挂载、策略拒绝、权限不足）；`acquire[...]` 返回能力元组，`Absent` 抛 `error`，`Unknown` / `Unsupported` 分别抛 `InfFsUnknownCapabilityError` / `InfFsUnsupportedCapabilityError`；`acquire` 不激活资源 | 探测是总函数；获取失败语义单一 |
-| 8 | `File` 暴露 `canonical_path`（别名解析后的规范路径）与 `name_semantics`；`NameSemantics(fold, validate)` 以行为描述名称等价与合法性（预设 POSIX_NAMES / CASEFOLD_NAMES / NFD_CASEFOLD_NAMES / WINDOWS_NAMES） | 组合层按真实资源授权；大小写 / Unicode / 保留名统一表达 |
+| 8 | `File` 暴露 `canonical_path`（别名解析后的规范路径）与 `name_semantics`；`NameSemantics(fold, validate)` 以行为描述名称等价与合法性（预设 POSIX_NAMES / CASEFOLD_NAMES / NFD_CASEFOLD_NAMES / WINDOWS_NAMES；平台名称规则见 ADR-0006） | 组合层按真实资源授权；大小写 / Unicode / 保留名统一表达 |
 | 9 | 异常族以 `InfFsError` 为根，分 Path / Access / IO / Capability 四条语义轴，不继承 `OSError`；异常携带 `path`；errno 不落在异常字段上（`from exc` 保留原因链） | 隔离宿主异常语义；避免与内建同名 |
 | 10 | 文件内容能力正交：ReadableFile / WritableFile / SeekableFile / TruncateFile；目录读写正交：ReadableDirectory（entries 枚举）/ WritableDirectory（create / replace / unlink / mkdir / rmdir / rename）；Stat / Sync / Mount / PosixMode* / Acl* 各自独立 | 读写、枚举、截断、同步、权限互不隐含 |
 | 11 | 后端 `MemoryFileSystem`：dict 树、条目名 POSIX 语义、UTC 墙上时钟微秒 `mtime`（`resolution_ns=1_000`）；unlink / replace 后旧能力仍指向原节点；已删空目录的句柄枚举为空、stat 仍可读、变更报 NotFound；`sync` 为 no-op；不保证线程安全 | 无宿主依赖，测试替身与确定性场景可用 |
@@ -231,11 +231,14 @@ else:
 - `NameSemantics(fold, validate)` 以**行为**描述名称语义：`fold(a) == fold(b)` 即同一目录项；
   `validate` 对非法名抛 `InfFsInvalidPathError`（无路径时由调用方补 `with_path`）；
 - 预设：`POSIX_NAMES`（恒等折叠；拒绝空名 / `.` / `..` / 含 `/` / NUL / 超过 255 字节）、
-  `CASEFOLD_NAMES`（`str.casefold`）、`NFD_CASEFOLD_NAMES`（NFD + casefold）、
-  `WINDOWS_NAMES`（去尾随点 / 空格 + casefold；另拒绝 `<>:"\|?*`、控制字符与保留设备名）；
+  `CASEFOLD_NAMES`（`str.casefold`）、`NFD_CASEFOLD_NAMES`（NFD + casefold，macOS 大小写不敏感近似）、
+  `WINDOWS_NAMES`（Win32 去尾随点/空格 + NTFS `$UpCase` 语义：逐 BMP 码元简单成对大写，
+  不做 Unicode 归一化、不做完整 casefold；按 255 个 UTF-16 码元与 Windows 保留设备名（含
+  `COM¹/²/³`、`LPT¹/²/³`）校验；规则与来源见 ADR-0006）；
 - `environment.host_names(root)` 实测宿主语义（临时文件探针）：Windows → `WINDOWS_NAMES`；
   区分大小写的 POSIX → `POSIX_NAMES`；macOS 非敏感 → `NFD_CASEFOLD_NAMES`；其余非敏感 → `CASEFOLD_NAMES`；
-  不可写时回退平台默认；按根缓存；
+  不可写时回退平台默认；按根缓存；已知近似（未探测 Windows 按目录大小写敏感标志与卷 `$UpCase`
+  版本、macOS 大小写敏感卷未表达归一化不敏感）见 ADR-0006 与 §13；
 - 语义挂在 `File.name_semantics` 与目录能力的 `names` 上；`PolicyFileSystem` 用二者做规则折叠匹配，
   `walk` / `acquire_at` 等助手据此一致解释条目名。
 
@@ -314,10 +317,12 @@ InfFsError
     Host 报源路径（`os.replace` 仅暴露单一 errno），语义测试对该处只锁异常类型、不锁 path；
 - 测试目录镜像源码目录：`tests/filesystem/backend/{host,memory,mount,policy}/` 对应后端子包；
   `tests/filesystem/backend/test_semantics.py` 留在 `backend/` 作为跨后端语义契约；
+- Windows 实测：`tests/filesystem/backend/host/test_windows_names.py` 仅在 Windows 运行，在真实
+  NTFS `tmp_path` 上验证 NFC/NFD 不归一化、简单成对大写冲突与非成对名称并存（其余平台跳过）；
 - 质量门：`uv run ruff check` / `ruff format --check`、`uv run pyright`（strict，`src/` 零
   `# type:` / `# pyright` 遮蔽）、`uv run pytest --cov=infinity_filesystem --cov-fail-under=90`
-  （当前 287 passed / 2 skipped，覆盖率约 93.6%）、pre-commit（含 agent-kit drift check）、
-  GitHub Actions 三平台（ubuntu / windows / macos）。
+  （当前 294 passed / 22 skipped（Linux；20 条 Windows 专属实测跳过），覆盖率约 93.7%）、
+  pre-commit（含 agent-kit drift check）、GitHub Actions 三平台（ubuntu / windows / macos）。
 
 ## 11. 包布局
 
@@ -378,7 +383,9 @@ filesystem.backend.policy                    Access / PolicyRule / PolicyFileSys
 4. rename 目标类型错误的 `.path` 在 Memory 与 Host 之间未统一；
 5. 非 dirfd 平台（Windows 路径回退）语义弱于 POSIX；macOS 已删目录 fd 的枚举语义未实测；
 6. 自定义能力类型经挂载代理（动态子类 + `_RemappingHandler`）的行为未测试；
-7. 语义版本与兼容策略：0.3.0 alpha，缺 changelog / 弃用承诺。
+7. 语义版本与兼容策略：0.3.0 alpha，缺 changelog / 弃用承诺；
+8. 宿主名称语义近似：`host_names` 不探测 Windows 按目录大小写敏感标志与卷 `$UpCase` 版本；
+   macOS 大小写敏感卷返回 `POSIX_NAMES`，未表达 HFSX/APFS 归一化不敏感（详见 ADR-0006）。
 
 ## 14. 后果
 
@@ -404,6 +411,7 @@ filesystem.backend.policy                    Access / PolicyRule / PolicyFileSys
 | ADR-0002 文件句柄与打开模式 | 已弃用（被 ADR-0005 取代） | `OpenMode` / `openfs` 语义保留（见第 9 节）；`Cursor`、句柄 `stat()`、Overlay copy-up、`helpers.py`、`InfFsReadOnlyError` 写拒绝等已不存在或改由能力轴表达 |
 | ADR-0003 可选只读 FUSE 适配层 | 已废止（被 ADR-0005 取代） | FUSE 适配器已移出本库；需要时以独立项目消费能力协议 |
 | ADR-0004 能力对象模型与命名空间布局 | 已弃用（被 ADR-0005 取代） | 能力对象模型与命名空间布局仍为基线来源；其中 `@capability`、`FileSystemMixin`、`Cursor`、`Known` 等表述已失效；mtime 粒度、挂载错误路径、虚拟节点探测、处理器生命周期与语义契约以本 ADR 为准 |
+| ADR-0006 名称语义的跨平台规则 | 已采纳（细化 ADR-0005 §7.1） | 修订 `WINDOWS_NAMES` 的折叠与校验，记录 NTFS/Win32、HFS+/APFS、POSIX 的名称规则与来源；其余仍以 ADR-0005 为基线 |
 
-自本 ADR 起，**所有现行设计以 ADR-0005 为准**；后续设计变更应新增 ADR 并同步更新
+自本 ADR 起，**所有现行设计以 ADR-0005（及 ADR-0006 对 §7.1 的细化）为准**；后续设计变更应新增 ADR 并同步更新
 `docs/adr/README.md` 的状态索引。
