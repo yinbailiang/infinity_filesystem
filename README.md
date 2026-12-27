@@ -13,7 +13,7 @@
 - 后端：`MemoryFileSystem`（UTC 墙上时钟、POSIX 删除后句柄语义）、`HostDirectory`（fd 语义、真实权限、fsync）。
 - 组合：`MountTable`（挂载即能力、只读挂载）、`PolicyFileSystem`（按路径衰减）。
 - 适配：`openfs` 返回 `io.RawIOBase`；`walk` / `read_chunks` / `write_all` 提供遍历与流式。
-- 不提供：FUSE、SQLite、Overlay、安全沙盒、并发控制（见 `docs/adr/0004`）。
+- 不提供：FUSE、SQLite、Overlay、安全沙盒、并发控制（见 `docs/adr/0005`）。
 
 ## 安装
 

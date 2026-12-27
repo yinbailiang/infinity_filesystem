@@ -6,7 +6,7 @@ from .environment import is_windows
 __all__ = ['AnyPath', 'StandardPath', 'is_valid_posix_path', 'native_to_posix', 'posix_to_native']
 
 type StrPath = str | os.PathLike[str] | PurePath
-# 入口宽松、VFS 层严格：AnyPath 只用于构造/拼接入口（见 ADR-0001 决策 13）
+# 入口宽松、VFS 层严格：AnyPath 只用于构造/拼接入口（见 ADR-0005）
 type AnyPath = str | os.PathLike[str] | StandardPath
 
 
