@@ -29,7 +29,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS 由 main 的 Test workflow 覆盖；发布门禁使用稳定的 ubuntu / windows，
+        # 避免 GitHub 托管 macOS runner 排队或被取消时阻塞 PyPI 发布。
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.15"]
 
     steps:
