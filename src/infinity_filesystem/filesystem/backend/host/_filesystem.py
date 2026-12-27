@@ -5,21 +5,21 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from ...environment import host_mtime_resolution_ns, host_names
-from ...errors import (
+from ....environment import host_mtime_resolution_ns, host_names
+from ....errors import (
     InfFsAccessError,
     InfFsInvalidPathError,
     InfFsNotFoundError,
     InfFsPathError,
 )
-from ...path import StandardPath
-from ..protocol import Absent, Resolved
-from ._host_common import HostNode
+from ....path import StandardPath
+from ...protocol import Absent, Resolved
+from ._common import HostNode
 
 if os.open in os.supports_dir_fd:
-    from ._host_posix import PosixPlatform as _HostPlatform
+    from ._posix import PosixPlatform as _HostPlatform
 else:
-    from ._host_path import PathPlatform as _HostPlatform
+    from ._path import PathPlatform as _HostPlatform
 
 __all__ = ['HostDirectory']
 

@@ -11,16 +11,15 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, TypeForm, cast
+from typing import TypeForm, cast
 
-from ...errors import (
-    InfFsError,
+from ....errors import (
     InfFsInvalidPathError,
     InfFsMountConflictError,
     InfFsMountNotFoundError,
 )
-from ...path import StandardPath
-from ..capabilities import (
+from ....path import StandardPath
+from ...capabilities import (
     POSIX_NAMES,
     DirectoryEntry,
     FileInfo,
@@ -39,7 +38,8 @@ from ..capabilities import (
     is_known_capability,
     is_write_capability,
 )
-from ..protocol import Absent, Capability, CapabilityHandler, File, FileSystem, Resolved, Unknown, Unsupported
+from ...protocol import Absent, Capability, File, FileSystem, Resolved, Unknown, Unsupported
+from ._remap import remap_capability, remap_probe
 
 __all__ = ['MountTable']
 
@@ -49,105 +49,6 @@ type _MountEntryProvider = Callable[[StandardPath], tuple[MountEntry, ...]]
 type _ChildNameProvider = Callable[[StandardPath], tuple[str, ...]]
 type _MountOperation = Callable[[StandardPath, str, FileSystem, bool], None]
 type _UnmountOperation = Callable[[StandardPath, str], None]
-
-type _CapabilityProxyFactory = Callable[[Capability, StandardPath], Capability]
-
-_capability_proxy_factories: dict[type[Capability], _CapabilityProxyFactory] = {}
-
-
-def _relocate_error(exc: InfFsError, mount_path: StandardPath) -> InfFsError:
-    path = exc.path
-    if path is None or not path.is_absolute():
-        return exc
-    relocated = mount_path if path == ROOT else mount_path / path.relative_to(ROOT)
-    return exc.with_path(relocated)
-
-
-class _RemappingHandler:
-    """处理器代理：把后端本地路径错误改写为命名空间路径。"""
-
-    __slots__ = ('_handler', '_mount_path')
-
-    def __init__(self, handler: CapabilityHandler, mount_path: StandardPath) -> None:
-        self._handler = handler
-        self._mount_path = mount_path
-
-    def __getattr__(self, name: str) -> Any:
-        attribute: Any = getattr(self._handler, name)
-        if not callable(attribute):
-            return attribute
-
-        def invoke(*args: Any, **kwargs: Any) -> Any:
-            try:
-                return attribute(*args, **kwargs)
-            except InfFsError as exc:
-                raise _relocate_error(exc, self._mount_path) from exc
-
-        return invoke
-
-
-def _proxy_init(self: Any, capability: Capability, mount_path: StandardPath) -> None:
-    self._capability_proxy_target = capability
-    self._capability_proxy_path = mount_path
-
-
-def _proxy_enter(self: Any) -> _RemappingHandler:
-    target = cast(Capability, self._capability_proxy_target)
-    mount_path = cast(StandardPath, self._capability_proxy_path)
-    try:
-        handler = target.__enter__()
-    except InfFsError as exc:
-        raise _relocate_error(exc, mount_path) from exc
-    return _RemappingHandler(handler, mount_path)
-
-
-def _proxy_exit(
-    self: Any,
-    exc_type: type[BaseException] | None,
-    exc: BaseException | None,
-    tb: TracebackType | None,
-) -> None:
-    self._capability_proxy_target.__exit__(exc_type, exc, tb)
-
-
-def _delegated_property(name: str) -> property:
-    def getter(self: Any) -> Any:
-        return getattr(self._capability_proxy_target, name)
-
-    return property(getter)
-
-
-def _proxy_factory(base: type[Capability]) -> _CapabilityProxyFactory:
-    factory = _capability_proxy_factories.get(base)
-    if factory is not None:
-        return factory
-    namespace: dict[str, Any] = {
-        '__init__': _proxy_init,
-        '__enter__': _proxy_enter,
-        '__exit__': _proxy_exit,
-    }
-    for klass in base.__mro__:
-        for name, member in vars(klass).items():
-            if isinstance(member, property) and name not in namespace:
-                namespace[name] = _delegated_property(name)
-    factory = cast(_CapabilityProxyFactory, type(f'_{base.__name__}Remapped', (base,), namespace))
-    _capability_proxy_factories[base] = factory
-    return factory
-
-
-def _remap_capability[CapabilityType: Capability](
-    capability: CapabilityType, mount_path: StandardPath
-) -> CapabilityType:
-    factory = _proxy_factory(type(capability))
-    return cast(CapabilityType, factory(capability, mount_path))
-
-
-def _remap_probe[CapabilityType: Capability](
-    probed: CapabilityType | Unsupported | Unknown, mount_path: StandardPath
-) -> CapabilityType | Unsupported | Unknown:
-    if probed is Unsupported or probed is Unknown:
-        return probed
-    return _remap_capability(cast(CapabilityType, probed), mount_path)
 
 
 @dataclass(frozen=True)
@@ -384,18 +285,18 @@ class _MountedFile:
                     CapabilityType,
                     _TableWritableMountCapability(self._mount_operation, self._unmount_operation, self._path),
                 )
-            return _remap_probe(self._inner.probe(capability), self._mount_path)
+            return remap_probe(self._inner.probe(capability), self._mount_path)
         if cap is ReadableDirectoryCapability:
             child_names = self._child_names(self._path)
             probed = self._inner.probe(capability)
             if not child_names:
-                return _remap_probe(probed, self._mount_path)
+                return remap_probe(probed, self._mount_path)
             inner_capability = (
                 None if probed is Unknown or probed is Unsupported else cast(ReadableDirectoryCapability, probed)
             )
             merged = _MergedDirectoryCapability(inner_capability, child_names)
-            return cast(CapabilityType, _remap_capability(merged, self._mount_path))
-        return _remap_probe(self._inner.probe(capability), self._mount_path)
+            return cast(CapabilityType, remap_capability(merged, self._mount_path))
+        return remap_probe(self._inner.probe(capability), self._mount_path)
 
 
 class MountTable:

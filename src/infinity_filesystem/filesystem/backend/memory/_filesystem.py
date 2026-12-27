@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from types import TracebackType
 from typing import TypeForm, cast
 
-from ...errors import (
+from ....errors import (
     InfFsAlreadyExistsError,
     InfFsDirectoryNotEmptyError,
     InfFsInvalidPathError,
@@ -17,8 +17,8 @@ from ...errors import (
     InfFsNotADirectoryError,
     InfFsNotFoundError,
 )
-from ...path import StandardPath
-from ..capabilities import (
+from ....path import StandardPath
+from ...capabilities import (
     POSIX_NAMES,
     ClockKind,
     DirectoryEntry,
@@ -43,7 +43,7 @@ from ..capabilities import (
     WritableFileCapability,
     WritableFileHandler,
 )
-from ..protocol import Absent, Capability, Resolved, Unknown, Unsupported
+from ...protocol import Absent, Capability, Resolved, Unknown, Unsupported
 
 __all__ = ['MemoryFileSystem']
 

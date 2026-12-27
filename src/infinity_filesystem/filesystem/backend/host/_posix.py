@@ -11,10 +11,10 @@ from collections.abc import Buffer
 from contextlib import suppress
 from pathlib import Path
 
-from ...errors import InfFsIOError, InfFsIsADirectoryError, InfFsNotADirectoryError, InfFsPathEscapeError
-from ...path import StandardPath
-from ..capabilities import DirectoryEntry, FileKind, NameSemantics
-from ._host_common import HostNode, kind_from_mode, map_os_error, map_os_errors
+from ....errors import InfFsIOError, InfFsIsADirectoryError, InfFsNotADirectoryError, InfFsPathEscapeError
+from ....path import StandardPath
+from ...capabilities import DirectoryEntry, FileKind, NameSemantics
+from ._common import HostNode, kind_from_mode, map_os_error, map_os_errors
 
 ROOT = StandardPath('/')
 

@@ -32,6 +32,25 @@ def test_nested_packages_are_namespaces_flat_inside() -> None:
     assert {'KNOWN_CAPABILITIES', 'is_known_capability'} <= set(fs.capabilities.__all__)
 
 
+def test_backend_subpackages_are_implementation_layout() -> None:
+    assert fs.backend.HostDirectory is fs.backend.host.HostDirectory
+    assert fs.backend.MemoryFileSystem is fs.backend.memory.MemoryFileSystem
+    assert fs.backend.MountTable is fs.backend.mount.MountTable
+    assert fs.backend.PolicyFileSystem is fs.backend.policy.PolicyFileSystem
+    assert fs.backend.Access is fs.backend.policy.Access
+    assert {'host', 'memory', 'mount', 'policy'} <= set(fs.backend.__all__)
+
+
+def test_backend_subpackages_export_public_entries() -> None:
+    for module in (fs.backend.host, fs.backend.memory, fs.backend.mount, fs.backend.policy):
+        for name in module.__all__:
+            assert hasattr(module, name), f'{module.__name__}.{name}'
+    assert fs.backend.host.__all__ == ['HostDirectory']
+    assert fs.backend.memory.__all__ == ['MemoryFileSystem']
+    assert fs.backend.mount.__all__ == ['MountTable']
+    assert fs.backend.policy.__all__ == ['Access', 'PolicyFileSystem', 'PolicyRule']
+
+
 def test_namespace_all_resolves() -> None:
     for module in (root, fs, fs.backend, fs.capabilities):
         for name in module.__all__:

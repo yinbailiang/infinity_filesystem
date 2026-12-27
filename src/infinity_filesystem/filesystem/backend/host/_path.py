@@ -10,15 +10,15 @@ from collections.abc import Buffer
 from contextlib import suppress
 from pathlib import Path
 
-from ...errors import (
+from ....errors import (
     InfFsAlreadyExistsError,
     InfFsIsADirectoryError,
     InfFsNotADirectoryError,
     InfFsPathEscapeError,
 )
-from ...path import StandardPath
-from ..capabilities import DirectoryEntry, NameSemantics
-from ._host_common import HostNode, map_os_error, map_os_errors, scandir_kind
+from ....path import StandardPath
+from ...capabilities import DirectoryEntry, NameSemantics
+from ._common import HostNode, map_os_error, map_os_errors, scandir_kind
 
 
 class _PathReadDriver:

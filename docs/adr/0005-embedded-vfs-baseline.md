@@ -29,7 +29,7 @@ SQLite 后端、`Cursor`、`Known`、`@capability`、`FileSystemMixin` 等），
 | 9 | 异常族以 `InfFsError` 为根，分 Path / Access / IO / Capability 四条语义轴，不继承 `OSError`；异常携带 `path`；errno 不落在异常字段上（`from exc` 保留原因链） | 隔离宿主异常语义；避免与内建同名 |
 | 10 | 文件内容能力正交：ReadableFile / WritableFile / SeekableFile / TruncateFile；目录读写正交：ReadableDirectory（entries 枚举）/ WritableDirectory（create / replace / unlink / mkdir / rmdir / rename）；Stat / Sync / Mount / PosixMode* / Acl* 各自独立 | 读写、枚举、截断、同步、权限互不隐含 |
 | 11 | 后端 `MemoryFileSystem`：dict 树、条目名 POSIX 语义、UTC 墙上时钟微秒 `mtime`（`resolution_ns=1_000`）；unlink / replace 后旧能力仍指向原节点；已删空目录的句柄枚举为空、stat 仍可读、变更报 NotFound；`sync` 为 no-op；不保证线程安全 | 无宿主依赖，测试替身与确定性场景可用 |
-| 12 | 后端 `HostDirectory` 分平台驱动：`_host_posix`（dirfd / openat）、`_host_path`（非 dirfd 路径回退），共享节点与能力包装在 `_host_common`；名称语义与 mtime 粒度由 `environment` 实测探针（`host_names` / `host_mtime_resolution_ns`）得出并按根缓存 | POSIX fd 语义一致；Windows/macOS 行为显式化 |
+| 12 | 后端 `HostDirectory` 分平台驱动：`host/_posix.py`（dirfd / openat）、`host/_path.py`（非 dirfd 路径回退），共享节点与能力包装在 `host/_common.py`；名称语义与 mtime 粒度由 `environment` 实测探针（`host_names` / `host_mtime_resolution_ns`）得出并按根缓存 | POSIX fd 语义一致；Windows/macOS 行为显式化 |
 | 13 | 宿主语义：POSIX 解析时即固定 fd（fd→inode，rename / unlink / replace 后旧能力继续可用）；符号链接在根内解析，越界 / 成环 → `InfFsPathEscapeError`；权限按真实 open / `os.access` 校验；非 dirfd 平台能力较弱（无旧句柄语义、无 POSIX mode、目录 sync 不可用） | 对齐 `open(2)` 语义；平台差异由模式标志门控 |
 | 14 | 持久化：写入每次调用后 flush 到内核；`SyncCapability` 对文件 / 目录 `fsync`（POSIX 目录可用）；`replace` = 同目录临时文件写入并 `fsync` 后 `os.replace`（目录项持久化由目录 `SyncCapability` 负责，`replace` 自身不做父目录 `fsync`） | 持久化归属显式；语义与实现一致 |
 | 15 | 挂载：`MountTable` 最长前缀（路径分量边界）路由；根与挂载点祖先合成虚拟目录；只读挂载拦截写类能力（`probe` → `Unsupported`）；挂载即能力（仅 `WritableMountCapability` 可变更）并拒绝重复挂载与挂载环；`MountEntry` 不暴露被挂载的 FS | 默认拒绝、无宿主回落、可嵌套组合 |
@@ -171,8 +171,9 @@ else:
 
 ### 5.2 `HostDirectory`
 
-- `host.py` 只做平台分发：`os.open in os.supports_dir_fd` → `_host_posix.PosixPlatform`，
-  否则 `_host_path.PathPlatform`；能力探测、错误映射与能力包装在 `_host_common.HostNode`；
+- `host/_filesystem.py` 只做平台分发：`os.open in os.supports_dir_fd` → `host/_posix.py` 的
+  `PosixPlatform`，否则 `host/_path.py` 的 `PathPlatform`；能力探测、错误映射与能力包装在
+  `host/_common.py` 的 `HostNode`；
 - 根内收容：`resolve` 拒绝相对路径 / `..`；解析结果必须仍在 `root` 内，越界或链接成环 →
   `InfFsPathEscapeError`；错误映射 `map_os_error`（FileNotFound→NotFound、FileExists→AlreadyExists、
   IsADirectory/EISDIR→IsADirectory、NotADirectory/ENOTDIR→NotADirectory、Permission→Permission、
@@ -311,23 +312,33 @@ InfFsError
     （memory 恒真；host = `sys.platform.startswith('linux')`）；
   - 已知差异：rename 目标类型错误（文件↔目录、目录覆盖非空）的 `.path`，Memory 报目标路径、
     Host 报源路径（`os.replace` 仅暴露单一 errno），语义测试对该处只锁异常类型、不锁 path；
+- 测试目录镜像源码目录：`tests/filesystem/backend/{host,memory,mount,policy}/` 对应后端子包；
+  `tests/filesystem/backend/test_semantics.py` 留在 `backend/` 作为跨后端语义契约；
 - 质量门：`uv run ruff check` / `ruff format --check`、`uv run pyright`（strict，`src/` 零
   `# type:` / `# pyright` 遮蔽）、`uv run pytest --cov=infinity_filesystem --cov-fail-under=90`
-  （当前 285 passed / 2 skipped，覆盖率约 93.5%）、pre-commit（含 agent-kit drift check）、
+  （当前 287 passed / 2 skipped，覆盖率约 93.6%）、pre-commit（含 agent-kit drift check）、
   GitHub Actions 三平台（ubuntu / windows / macos）。
-
 
 ## 11. 包布局
 
 ```
 infinity_filesystem                         扁平导出 environment / errors / path + filesystem 命名空间
 infinity_filesystem.filesystem              扁平导出 protocol / openfs / walk / chunks + backend / capabilities 命名空间
-infinity_filesystem.filesystem.backend      全平：Access / HostDirectory / MemoryFileSystem / MountTable / PolicyFileSystem / PolicyRule
 infinity_filesystem.filesystem.capabilities 全平：各能力类 / 处理器协议 / 记录类型 / 名称语义 / 分类判定
+infinity_filesystem.filesystem.backend      公共导入面：扁平导出 Access / HostDirectory / MemoryFileSystem /
+                                            MountTable / PolicyFileSystem / PolicyRule + host / memory / mount / policy 子包
+filesystem.backend.host                      HostDirectory：_filesystem / _common / _posix / _path
+filesystem.backend.memory                    MemoryFileSystem：_filesystem
+filesystem.backend.mount                     MountTable：_filesystem / _remap
+filesystem.backend.policy                    Access / PolicyRule / PolicyFileSystem：_filesystem
 ```
 
-规则：**包内直接模块的名字扁平导出；子包只作为命名空间暴露，不向父层递归展开**；每个名字只在所属命名空间出现一次。
+规则：
 
+- **包内直接模块的名字扁平导出；子包只作为命名空间暴露，不向父层递归展开**；
+- `backend` 是后端的唯一公共导入面（`from infinity_filesystem.filesystem.backend import HostDirectory` 等保持不变）；
+- 每个后端占一个子包（`host` / `memory` / `mount` / `policy`），子包 `__init__` 只导出自身公共入口；
+  内部组件以 `_` 前缀的私有模块拆分（如 `host/_common.py`、`mount/_remap.py`），属实现布局、不承诺为稳定 API；
 - 包根：`StandardPath`、`AnyPath`、`is_valid_posix_path` / `native_to_posix` / `posix_to_native`、
   `host_case_sensitive` / `host_mtime_resolution_ns` / `host_names` / `is_windows`、全部 `InfFs*` 异常；
 - `filesystem`：`protocol` 的 `Absent` / `Capability` / `File` / `FileSystem` / `ProbeResult` / `Resolved` /

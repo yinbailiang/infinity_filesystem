@@ -154,8 +154,8 @@ for parent, entry in walk(fs, StandardPath('/')):
   `pywin32` 依赖决策，当前显式 `Unsupported`。
 - 权限位不在 `stat` 数据里（`FileInfo` 无 `mode`）。
 - 写入每次调用后 flush 到内核；`SyncCapability` 的处理器在进入时绑定 fd：文件
-  `fsync` 数据与元数据，目录 `fsync` 目录项；`replace` 为“临时文件 fsync → rename
-  → 目录 fsync”。
+  `fsync` 数据与元数据，目录 `fsync` 目录项；`replace` 为“临时文件 fsync → rename”
+  （目录项持久化由目录 `SyncCapability` 的 `fsync` 负责）。
 
 ## 代码布局
 
@@ -169,11 +169,18 @@ src/infinity_filesystem/
     ├── openfs.py             # io.RawIOBase 适配
     ├── walk.py / chunks.py   # 遍历与流式助手
     ├── capabilities/         # 能力 dataclass（每个语义一个模块）
-    └── backend/              # memory / host / mount / policy
+    └── backend/              # 公共导入面（扁平导出）
+        ├── host/             # HostDirectory：_filesystem / _common / _posix / _path
+        ├── memory/           # MemoryFileSystem：_filesystem
+        ├── mount/            # MountTable：_filesystem / _remap（错误路径重写）
+        └── policy/           # Access / PolicyRule / PolicyFileSystem：_filesystem
 ```
 
 命名空间约定：一个文件夹就是一个命名空间，包内直接模块的名字扁平导出；子包只作为
 命名空间暴露（`from infinity_filesystem.filesystem.backend import HostDirectory`）。
+`backend` 的公共导入面保持扁平（`HostDirectory` / `MemoryFileSystem` / `MountTable` /
+`PolicyFileSystem` / `Access` / `PolicyRule`）；每个后端占一个子包（`host` / `memory` /
+`mount` / `policy`），子包只导出自身公共入口，内部组件以 `_` 前缀私有模块拆分。
 
 ## 开发
 

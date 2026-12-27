@@ -16,10 +16,10 @@ from dataclasses import dataclass
 from enum import Flag, auto
 from typing import TypeForm, cast
 
-from ...errors import InfFsPermissionError
-from ...path import StandardPath
-from ..capabilities import POSIX_NAMES, NameSemantics, is_write_capability
-from ..protocol import Absent, Capability, File, FileSystem, Resolved, Unknown, Unsupported
+from ....errors import InfFsPermissionError
+from ....path import StandardPath
+from ...capabilities import POSIX_NAMES, NameSemantics, is_write_capability
+from ...protocol import Absent, Capability, File, FileSystem, Resolved, Unknown, Unsupported
 
 __all__ = ['Access', 'PolicyFileSystem', 'PolicyRule']
 

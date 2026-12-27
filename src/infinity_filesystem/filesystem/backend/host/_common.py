@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from types import TracebackType
 from typing import Protocol, TypeForm, cast
 
-from ...errors import (
+from ....errors import (
     InfFsAlreadyExistsError,
     InfFsDirectoryNotEmptyError,
     InfFsError,
@@ -22,8 +22,8 @@ from ...errors import (
     InfFsNotFoundError,
     InfFsPermissionError,
 )
-from ...path import StandardPath
-from ..capabilities import (
+from ....path import StandardPath
+from ...capabilities import (
     AclReadCapability,
     AclWriteCapability,
     ClockKind,
@@ -53,7 +53,7 @@ from ..capabilities import (
     WritableFileCapability,
     WritableFileHandler,
 )
-from ..protocol import Capability, Unknown, Unsupported
+from ...protocol import Capability, Unknown, Unsupported
 
 
 def map_os_error(exc: OSError, path: StandardPath) -> InfFsError:
